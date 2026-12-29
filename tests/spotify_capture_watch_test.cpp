@@ -54,6 +54,29 @@ int main()
     }
     puts("PASS native lease, 50 pause returns, silence, 200 ms ramp, retained loudness and player change");
 
+    for (double previous : {0.01, 0.02, 0.04, 0.08}) {
+        for (unsigned packet : {240u,480u,960u}) {
+            level.begin(false);
+            level.mean_square = previous * previous;
+            level.gain = 0.16 / previous;
+            level.begin(true);
+            level.observe(0.9, packet, false, 0.16);
+            level.observe(0.0, packet, true, 0.16);
+            assert(level.lead_frames == 0);
+            for (unsigned t=0; t<48000; t+=packet) {
+                level.observe(0.16*0.16, packet, true, 0.16);
+                for (unsigned i=0; i<packet; ++i) {
+                    float f = level.next(true);
+                    assert(f*level.gain<=1.0001);
+                }
+            }
+            assert(std::abs(level.gain-1.0)<0.0001);
+            level.begin(false);
+            assert(level.lead_frames==0 && level.inherited==1.0);
+        }
+    }
+    puts("PASS 12 quiet-to-loud transitions and clean gain reset");
+
     using Watch = fm::SpotifyCaptureWatch;
     using Reason = Watch::Failure;
     Watch w;

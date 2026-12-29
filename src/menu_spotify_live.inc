@@ -29,7 +29,8 @@ static std::string preflight_spotify_option(const std::string &key, const std::s
     if (!src) return {};
     const int station = streaming_station(src->media);
     // Apple Music is not checked: its Store app keeps no install marker the mod can read.
-    if (value == "1" && src->media != 2 && src->media != 4 && g_cfg.hide_uninstalled && !fm::streaming_app_installed(src->media))
+    if (value == "1" && src->media != 2 && src->media != 4 && g_cfg.hide_uninstalled &&
+        !(src->media == 1 && fm::radio_web::enabled()) && !fm::streaming_app_installed(src->media))
         return std::string(src->label) + " is not installed, so its source stays hidden.";
     int other_missing = 0;   // the other streaming sources' reserved slots, not yet in use
     for (const auto &s : kStreamingSources)
@@ -63,7 +64,8 @@ static void apply_spotify_option(const std::string &key) {
     const int old = g_engine.station_index();
     // Preflight and append run on the same tick; no other thread can allocate source slots.
     if (enabled && station < 0)
-        station = g_engine.add_station({src->name, "", false, src->media});
+        station = g_engine.add_station({src->media==1 && fm::radio_web::enabled() ? L"YouTube Music" : src->name,
+                                        "", false, src->media});
     if (!enabled && station >= 0 && !g_engine.station_off(station) &&
         g_engine.visible_count()==1 && !g_has_local)
         g_has_local = g_engine.add_station({L"Local Music",""}) >= 0;

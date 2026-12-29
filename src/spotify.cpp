@@ -1,5 +1,6 @@
 // spotify.cpp  --  Spotify through Windows' media controls (SMTC) and the per-app volume mixer.
 #include "spotify.hpp"
+#include "phone_shuffle.hpp"
 #include "mixer_session.hpp"
 #include "mixer_record.hpp"
 #include <map>
@@ -7,6 +8,7 @@
 #include "apple_music.hpp"
 #include "spotify_capture.hpp"
 #include "spotify_playback.hpp"
+#include "radio_web.hpp"
 #include "linux_bridge.hpp"
 
 #include <windows.h>
@@ -77,17 +79,101 @@ std::wstring lower(std::wstring s)
     return s;
 }
 
+PhoneShuffle g_phone_shuffle;
+
+uint32_t shuffle_key(){
+    return PhoneShuffle::key(g_selection.current(),radio_web::enabled());
+}
+
+// Owned solely by run(). Never marshal a media object to the UI thread.
+struct PlayerShuffle {
+    GlobalSystemMediaTransportControlsSession selected{nullptr};
+    radio_web::Binding binding{};
+    uint32_t key=0, since=0;
+    ULONGLONG due=0;
+    void reset(){
+        selected=nullptr;
+        g_phone_shuffle.clear();
+        due=0;
+    }
+    void poll(GlobalSystemMediaTransportControlsSessionManager const& mgr,
+              GlobalSystemMediaTransportControlsSession const& s,
+              GlobalSystemMediaTransportControlsSessionPlaybackInfo const& pb,
+              const std::wstring& id, uint32_t activation) noexcept {
+        const auto now=GetTickCount64();
+        if((activation&7u)!=1u || now>=radio_web::phone_scan_until.load()){
+            if(selected || g_phone_shuffle.pending.load())reset();
+            return;
+        }
+        if(now<due && !g_phone_shuffle.pending.load())return;
+        due=now+300;
+        const auto request=g_phone_shuffle.pending.exchange(0);
+        try{
+            const bool web=radio_web::session(id);
+            const auto bound=radio_web::bound.load();
+            const auto tag=PhoneShuffle::key(activation,web);
+            // Ordinary browser tabs and arbitrary apps with "spotify" in the name
+            // do not represent the player's selected native Spotify session.
+            const auto name=lower(id);
+            const bool desktop=name==L"spotify.exe" || name==L"spotify" || name.find(L"spotifyab.spotifymusic_")==0;
+            const auto controls=pb.Controls();
+            const auto state=pb.IsShuffleActive();
+            if((web ? !radio_web::valid(bound) : !desktop) || tag!=shuffle_key() ||
+               !state || !controls || !controls.IsShuffleEnabled()){
+                selected=nullptr;g_phone_shuffle.observed=0;return;
+            }
+            // Check live identity and reject duplicate sessions. Pick() can return
+            // a cached session while paused, or the first of several app windows.
+            bool matched=false;
+            const auto sessions=mgr.GetSessions();
+            if(!sessions){reset();return;}
+            for(const auto& candidate:sessions){
+                if(!candidate)continue;
+                const auto other=lower(std::wstring(candidate.SourceAppUserModelId()));
+                if(other!=name)continue;
+                if(matched || candidate!=s){reset();return;}
+                matched=true;
+            }
+            if(!matched){reset();return;}
+            const bool on=state.Value();
+            const bool same=selected && selected==s && key==tag && radio_web::same_binding(binding,bound);
+            if(!same){
+                selected=s;key=tag;binding=bound;since=uint32_t(now)&~1u;
+            }
+            if(same && PhoneShuffle::accepts(request,tag,GetTickCount(),since,on) &&
+               !g_quit && activation==g_selection.current() && tag==shuffle_key() &&
+               radio_web::same_binding(binding,radio_web::bound.load()) &&
+               GetTickCount64()<radio_web::phone_scan_until.load()){
+                g_phone_shuffle.observed=0;
+                const auto op=s.TryChangeShuffleActiveAsync(!on);
+                if(!op || !op.get()) L("vice-phone: player declined shuffle");
+                else L("vice-phone: shuffle requested, awaiting player state");
+                due=0;
+                return; // only a later player report may update the UI
+            }
+            g_phone_shuffle.observed=PhoneShuffle::make(tag,uint32_t(now),on);
+        }catch(...){reset();}
+    }
+};
+
 // Spotify, or Spotifast (a lighter Spotify app: spotifast.exe, issue #65); "spotify" is not in "spotifast".
-bool is_spotify_app(const std::wstring& aumid)
+bool spotify_desktop_id(const std::wstring& aumid)
 {
     const std::wstring a = lower(aumid);
     return a.find(L"spotify") != std::wstring::npos || a.find(L"spotifast") != std::wstring::npos;
+}
+bool is_spotify_app(const std::wstring& aumid)
+{
+    return radio_web::enabled() ? radio_web::session(aumid) : spotify_desktop_id(aumid);
 }
 bool is_tidal_app(const std::wstring& aumid) { return lower(aumid).find(L"tidal") != std::wstring::npos; }   // com.squirrel.TIDAL.TIDAL
 // Any media app (#113): a player that isn't one of the three with a source of their own.
 bool is_other_app(const std::wstring& aumid)
 {
-    return !aumid.empty() && !is_spotify_app(aumid) && !is_tidal_app(aumid) && !apple_is_app(aumid);
+    // Switching target 1 to YouTube Music must not make Spotify a generic
+    // media player. The dedicated shortcut also never belongs to target 4.
+    return !aumid.empty() && !spotify_desktop_id(aumid) && !radio_web::session(aumid) &&
+           !is_tidal_app(aumid) && !apple_is_app(aumid);
 }
 bool is_app(int target, const std::wstring& aumid)
 {
@@ -110,6 +196,7 @@ bool is_browser(const std::wstring& aumid)
 std::vector<std::wstring> mixer_names(const std::wstring& aumid)
 {
     const std::wstring a = lower(aumid);
+    if (radio_web::enabled() && radio_web::session(a)) return {L"chrome.exe"};
     if (is_spotify_app(a)) return {L"spotify.exe", L"spotifast.exe"};
     if (is_tidal_app(a)) return {L"tidalplayer.exe", L"tidal.exe"};   // TIDAL renders its audio in TIDALPlayer.exe
     if (apple_is_app(a)) return apple_mixer_names();
@@ -238,9 +325,15 @@ struct MixerSessions {
     ~MixerSessions(){restore_all();}
 };
 int set_mixer_volume(MixerSessions& owner,const std::vector<std::wstring>& names,float v,bool unmute=false,
-                     SpotifyMixerCheck* check=nullptr)
+                     SpotifyMixerCheck* check=nullptr, bool web=false, bool repair=false)
 {
     int changed = 0;
+    const auto chrome = std::find(names.begin(), names.end(), L"chrome.exe") != names.end();
+    const auto binding = !chrome ? radio_web::Binding{} :
+        web && !repair ? radio_web::bound.load() : radio_web::from_shortcut();
+    // Without a verified shortcut, never lower every Chrome session on the PC.
+    // Also keep the two Chrome targets mutually exclusive on this machine.
+    if (chrome && (web ? !radio_web::valid(binding) : binding.pid != 0)) return 0;
     v = std::clamp(v, 0.0f, 1.0f);
     IMMDeviceEnumerator* en = nullptr;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator),
@@ -276,23 +369,41 @@ int set_mixer_volume(MixerSessions& owner,const std::vector<std::wstring>& names
                         }
                         std::wstring exe = lower(path);
                         exe = exe.substr(exe.find_last_of(L'\\') + 1);
-                        if (std::find(names.begin(), names.end(), exe) != names.end()) {
+                        if (std::find(names.begin(), names.end(), exe) != names.end() &&
+                            (!web || (exe==L"chrome.exe" && radio_web::owns(pid,binding)))) {
                             bool quiet = false;
                             ISimpleAudioVolume* vol = nullptr;
                             if (SUCCEEDED(ctl->QueryInterface(__uuidof(ISimpleAudioVolume), reinterpret_cast<void**>(&vol)))) {
                                 LPWSTR id=nullptr;
                                 if(SUCCEEDED(ctl2->GetSessionInstanceIdentifier(&id)) && id){
-                                    auto& entry=owner.sessions[id];
-                                    CoTaskMemFree(id);
-                                    entry.volume=vol;
-                                    entry.due=0;
+                                    const auto key = web ? std::wstring(L"vice-air-ytm") : exe;
                                     float now_level=0.f;
-                                    const float base=SUCCEEDED(vol->GetMasterVolume(&now_level))
-                                                         ? g_mixer_record.baseline(exe,now_level) : -1.f;
-                                    if(entry.level.apply(vol,v,unmute,base))++changed;
-                                    if(entry.level.volume_owned)g_mixer_record.note(exe,entry.level.original);
-                                    float actual;
-                                    quiet = check && SUCCEEDED(vol->GetMasterVolume(&actual)) && MixerSession::same(actual,v);
+                                    const bool known=SUCCEEDED(vol->GetMasterVolume(&now_level));
+                                    const bool recover=known && MixerSession::same(now_level,kSpotifyQuietVolume);
+                                    if (repair) {
+                                        // Recover only our exact attenuation, never a user's mute,
+                                        // 0%, 1%, or another non-default level. Never touch the mute flag.
+                                        if (recover && SUCCEEDED(vol->SetMasterVolume(v,nullptr))) ++changed;
+                                    } else {
+                                        auto& entry=owner.sessions[id];
+                                        entry.volume=vol;
+                                        entry.due=0;
+                                        const float base=recover ? g_mixer_record.baseline(key,now_level) : -1.f;
+                                        if(entry.level.apply(vol,v,unmute,base))++changed;
+                                        // A session created after startup can still have the
+                                        // quiet level left by an interrupted game.
+                                        if (recover && base>0.01f && MixerSession::same(v,kSpotifyQuietVolume)
+                                            && !entry.level.volume_owned) {
+                                            entry.level.original=base;
+                                            entry.level.written=now_level;
+                                            entry.level.volume_owned=true;
+                                        }
+                                        if (entry.level.volume_owned && MixerSession::same(v,kSpotifyQuietVolume)
+                                            && (!chrome || web)) g_mixer_record.note(key,entry.level.original);
+                                        float actual;
+                                        quiet = check && SUCCEEDED(vol->GetMasterVolume(&actual)) && MixerSession::same(actual,v);
+                                    }
+                                    CoTaskMemFree(id);
                                 }
                                 vol->Release();
                             }
@@ -354,20 +465,42 @@ GlobalSystemMediaTransportControlsSession pick(GlobalSystemMediaTransportControl
     if (target == 4) {
         // Any media app: the one playing; then the one Windows shows as current; then any.
         GlobalSystemMediaTransportControlsSession first{nullptr};
-        for (auto const& s : mgr.GetSessions()) {
-            if (!is_other_app(std::wstring{s.SourceAppUserModelId()})) continue;
+        const auto sessions = mgr.GetSessions();
+        if (!sessions) return nullptr;
+        int chrome_sessions=0;
+        for (const auto& item : sessions)
+            if (item && lower(std::wstring(item.SourceAppUserModelId())).find(L"chrome") != std::wstring::npos)
+                ++chrome_sessions;
+        const auto eligible = [&](const std::wstring& id) {
+            if (!is_other_app(id)) return false;
+            if (lower(id).find(L"chrome")==std::wstring::npos) return true;
+            return chrome_sessions==1 && !radio_web::from_shortcut().pid;
+        };
+        for (auto const& s : sessions) {
+            if (!s || !eligible(std::wstring{s.SourceAppUserModelId()})) continue;
             if (!first) first = s;
             const auto pb = s.GetPlaybackInfo();
             if (pb && pb.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing) return s;
         }
-        if (auto c = mgr.GetCurrentSession(); c && is_other_app(std::wstring{c.SourceAppUserModelId()})) return c;
+        if (auto c = mgr.GetCurrentSession(); c && eligible(std::wstring{c.SourceAppUserModelId()})) return c;
         return first;
+    }
+    if (target == 1 && radio_web::enabled()) {
+        if (!radio_web::valid(radio_web::bound.load())) return nullptr;
+        for (auto const& s : mgr.GetSessions()) {
+            const std::wstring id{s.SourceAppUserModelId()};
+            if (radio_web::session(id)) {
+                if (app) return nullptr;
+                app=s;
+            } else if (lower(id).find(L".musicprofile.") != std::wstring::npos) return nullptr;
+        }
+        return app;
     }
     if (target < 1 || target > 3) return app;
     for (auto const& s : mgr.GetSessions()) {
         const std::wstring id{s.SourceAppUserModelId()};
         if (!app && is_app(target, id)) app = s;
-        else if (is_browser(id)) {
+        else if (is_browser(id) && !radio_web::session(id)) {
             if (!any_browser) any_browser = s;
             if (!browser && has_album(s)) browser = s;
         }
@@ -379,6 +512,7 @@ GlobalSystemMediaTransportControlsSession pick(GlobalSystemMediaTransportControl
 
 void launch_app(int target)
 {
+    if (target == 1 && radio_web::enabled()) return;
     if (target == 1) ShellExecuteW(nullptr, L"open", L"spotify:", nullptr, nullptr, SW_SHOWMINNOACTIVE);
     else if (target == 3) ShellExecuteW(nullptr, L"open", L"tidal:", nullptr, nullptr, SW_SHOWMINNOACTIVE);   // protocol registered by the TIDAL desktop app
     else apple_launch_app();
@@ -483,16 +617,13 @@ void repair_left_turned_down()
     g_mixer_record.file = dir + L"\\mixer-restore.txt";
     g_mixer_record.load();
     if (g_mixer_record.volumes.empty()) return;
-    std::vector<std::wstring> names;
-    for (const auto& [exe, v] : g_mixer_record.volumes) names.push_back(exe);
-    // set_mixer_volume's own lease, given back at once: it writes the kept level and leaves it there.
-    for (const auto& [exe, v] : g_mixer_record.volumes)
-        L("media: %s was left turned down last time (the game closed before the mod could turn it back up); "
-          "turning it back up to %.0f%%", narrow(exe).c_str(), v * 100.0f);
-    {
-        MixerSessions once;
-        for (const auto& [exe, v] : g_mixer_record.volumes) set_mixer_volume(once, {exe}, v);
-        for (auto& [id, e] : once.sessions) e.level = {};   // not ours to turn back down
+    MixerSessions repair;
+    for (const auto& [key, v] : g_mixer_record.volumes) {
+        const bool web = key == L"vice-air-ytm";
+        // Legacy browser records cannot identify a Chrome profile safely.
+        if (!web && (key == L"chrome.exe" || is_browser(key))) continue;
+        if (set_mixer_volume(repair, {web ? L"chrome.exe" : key}, v, false, nullptr, web, true))
+            L("media: restored %s after an interrupted session", web ? "YouTube Music" : narrow(key).c_str());
     }
 }
 
@@ -570,6 +701,7 @@ void run()
     bool unmute_next = false;     // unmute it with the next volume change
     ULONGLONG next_poll = 0;
     AppleWindowController apple;
+    PlayerShuffle phoneShuffle;
     MixerSessions mixer;
     SpotifyMixerPause pause;
     std::uint64_t mixer_deadline = 0;
@@ -589,12 +721,28 @@ void run()
         }
     };
     double seek_pos = 0;                 // Apple Music: where the last scrub sent it
-    ULONGLONG seek_tick = 0, seek_hold_until = 0;
+    ULONGLONG seek_tick = 0, seek_hold_until = 0, phone_scan_due=0;
 
     while (!g_quit) {
         Sleep(GetTickCount64() < fast_scan_until ? 15 : 50);
         apple_music_tick();
         mixer.restore_due(GetTickCount64());
+        // A phone switch must have a real, warm target. Do the session enumeration
+        // here, off the game thread, only while the phone is asking about players.
+        const auto check_now=GetTickCount64();
+        if(check_now<radio_web::phone_scan_until.load() && check_now>=phone_scan_due){
+            phone_scan_due=check_now+800;
+            uint64_t mask=0;
+            try{
+                for(const auto& candidate:mgr.GetSessions()){
+                    const std::wstring id{candidate.SourceAppUserModelId()};
+                    const auto name=lower(id);
+                    if(radio_web::session(id))mask|=2;
+                    else if(name==L"spotify.exe" || name==L"spotify" || name.find(L"spotifyab.spotifymusic_")==0)mask|=1;
+                }
+            }catch(...){mask=0;}
+            radio_web::phone_sessions.store((check_now<<2)|mask);
+        }
         const auto activation = g_selection.current();
         const auto request = g_playback.load();
         const int target = SpotifySelection::target(activation);
@@ -602,6 +750,9 @@ void run()
         const bool launch = SpotifySelection::launch(activation);
         // Leaving a player (other source, other app, or none): pause it and give it its volume back.
         if (activation != cur_activation) {
+            phoneShuffle.reset();
+            our_pause_at = play_asked_at = 0;
+            you_paused = seen_playing = false;
             cur_activation = activation;
             if(cur){
                 try { cur.TryPauseAsync().get(); } catch (...) {}
@@ -668,6 +819,7 @@ void run()
         try { s = request.playing ? pick(mgr, target, player) : cur; } catch (...) {}
 
         if (!s) {
+            phoneShuffle.reset();
             if (cur) {
                 mixer.release_later();
                 cur=nullptr;
@@ -681,7 +833,7 @@ void run()
                 L("media: no %s player is open (start the %s app, or play something in the web player)", kName[target],
                   kName[target]);
             }
-            if (SpotifySelection::should_launch(activation,request.playing != 0,launched) &&
+            if (!(target==1 && radio_web::enabled()) && SpotifySelection::should_launch(activation,request.playing != 0,launched) &&
                 activation==g_selection.current() && !g_quit) {
                 launched = true;
                 launch_app(target);
@@ -703,6 +855,8 @@ void run()
                 mixer.release_later();
                 unmute_next=true;
             }
+            our_pause_at = play_asked_at = 0;
+            you_paused = seen_playing = false;
             last_aumid = aumid;
             pause = {};
             mixer_deadline = 0;
@@ -716,6 +870,7 @@ void run()
             last_play = -1;
         }
         cur = s;
+        if (target==1 && radio_web::session(aumid)!=radio_web::enabled()) continue;
         const std::wstring media_exe = target == 4 ? other_exe(aumid) : std::wstring();
         const auto names = target == 4 ? (media_exe.empty() ? std::vector<std::wstring>{} : std::vector<std::wstring>{media_exe})
                                        : mixer_names(aumid);
@@ -756,7 +911,7 @@ void run()
                     applied_vol = v;
                     if (desktop && last_play != 1 && !mixer_deadline) fast_scan_until = vnow + 500;
                     vol_check_at = vnow + (vnow < fast_scan_until ? 15 : 100);
-                    const int n = set_mixer_volume(mixer,names,v,unmute_next,native ? &check : nullptr);
+                    const int n = set_mixer_volume(mixer,names,v,unmute_next,native ? &check : nullptr, target==1 && radio_web::session(aumid));
                     pause.verified = native && (pause.verified || check.verified());
                     if (pause.verified) had_native_mixer = true;
                     unmute_next = native && !check.verified();
@@ -792,7 +947,8 @@ void run()
                 // A session that is going away (track change, player closing) can hand back null objects with
                 // S_OK. Calling into one is an access violation, which catch (...) doesn't stop: skip this round.
                 const auto pb_now = s.GetPlaybackInfo();
-                if (!pb_now) continue;
+                if (!pb_now) {phoneShuffle.reset();continue;}
+                phoneShuffle.poll(mgr,s,pb_now,aumid,activation);
                 const bool is_playing =
                     pb_now.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
                 const bool starting = want && last_play != 1 && (!you_paused || last_play == -1);
@@ -803,6 +959,7 @@ void run()
                 if (starting && (g_playback.load().packed() != request.packed() ||
                                  activation != g_selection.current() || g_quit)) continue;
                 if (ready == SpotifyMixerCheck::stop) {
+                    our_pause_at = play_asked_at = 0;
                     last_play = want; // retry only after another deliberate pause/play or source change
                     L("media: Spotify resume skipped: no verified quiet mixer session after 2 s");
                 } else if (ready == SpotifyMixerCheck::wait) {
@@ -816,27 +973,35 @@ void run()
                     last_play = want;
                     if (!want) {
                         unmute_next=true;
-                        if(is_playing)s.TryPauseAsync().get();
-                        our_pause_at = GetTickCount64();
+                        play_asked_at=0;
+                        our_pause_at=is_playing && s.TryPauseAsync().get() ? GetTickCount64() : 0;
                     }
                     // Played again soon after Custom paused it: the player may still report playing
                     // (its status lags), so ask it to play anyway, or it stays paused.
-                    else if (want && !you_paused && (!is_playing || GetTickCount64() - our_pause_at < 3000)) {
+                    else if (want && !you_paused && (!is_playing || (our_pause_at && GetTickCount64() - our_pause_at < 3000))) {
                         s.TryPlayAsync().get();
                         play_asked_at = GetTickCount64();
                     }
-                } else if (want && !you_paused && !is_playing && GetTickCount64() - our_pause_at < 6000 &&
+                } else if (want && !you_paused && !is_playing && our_pause_at && play_asked_at &&
+                           activation==g_selection.current() && !g_quit && g_playback.load().playing &&
+                           (!native || pause.verified) && GetTickCount64() - our_pause_at < 6000 &&
                            GetTickCount64() - play_asked_at >= 700) {
                     // Asked to play while its own pause was still landing: the player dropped the play. Ask again
                     // (for a few seconds after Custom's pause only: a pause you make in the app is still kept).
                     s.TryPlayAsync().get();
                     play_asked_at = GetTickCount64();
                     L("media: %s: asked to play again (the last play came while it was still pausing)", kName[target]);
-                } else if (want && seen_playing && !is_playing && GetTickCount64() - our_pause_at >= 3000) {
+                } else if (want && seen_playing && !is_playing && (!our_pause_at || GetTickCount64() - our_pause_at >= 3000)) {
                     // Paused in its app while Custom plays it (not Custom's own pause catching up).
                     you_paused = true;   // you paused it in the app while Custom played it
                 }
-                if (is_playing) you_paused = false;
+                if (is_playing) {
+                    you_paused = false;
+                    // A confirmed resume ends the retry window. Respect an immediate
+                    // manual pause, even within the six-second recovery period.
+                    if (play_asked_at && (!seen_playing || GetTickCount64()-play_asked_at>=700))
+                        our_pause_at = play_asked_at = 0;
+                }
                 seen_playing = is_playing;
                 // Scrubbing.
                 if (const int ms = g_seek_ms.exchange(0)) {
@@ -948,6 +1113,8 @@ void run()
 // ---- helper process (rundll32 "<this .asi>",SpotifyHelper <game pid>) ----------------------
 // Shared memory: the game writes the wishes and commands, the helper writes the player state.
 struct Shared {
+    radio_web::Binding web;
+    alignas(8) volatile LONG64 phone_until,phone_status;
     volatile LONG activation, seek_ms, shutdown;
     alignas(8) volatile LONG64 playback;
     volatile LONG cmd_w, cmd_r;
@@ -963,6 +1130,7 @@ struct Shared {
     LONG target;                      // which app the state belongs to
     LONG repeat;                      // the player repeats the song (issue #57)
     wchar_t exe[64];                  // target 4: the program recorded
+    alignas(8) volatile LONG64 phone_shuffle,phone_shuffle_request;
 };
 Shared* g_shm = nullptr;
 HANDLE g_map = nullptr;
@@ -988,6 +1156,7 @@ bool map_shared(DWORD pid, bool create)
 bool start_helper()
 {
     if (!map_shared(GetCurrentProcessId(), true)) return false;
+    g_shm->web=radio_web::bound.load();
     HMODULE self = nullptr;
     GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
                        reinterpret_cast<LPCWSTR>(&start_helper), &self);
@@ -1014,7 +1183,12 @@ bool start_helper()
     // or game thread can dereference a partially initialized or already unmapped bridge.
     while (!g_quit && WaitForSingleObject(pi.hProcess, 30) == WAIT_TIMEOUT) {
         InterlockedExchange64(&g_shm->playback, g_playback.load().packed());
-        InterlockedExchange(&g_shm->activation, static_cast<LONG>(g_selection.current()));
+        InterlockedExchange64(&g_shm->phone_until,radio_web::phone_scan_until.load());
+        g_phone_shuffle.observed=uint64_t(InterlockedCompareExchange64(&g_shm->phone_shuffle,0,0));
+        if(const auto req=g_phone_shuffle.pending.exchange(0))
+            InterlockedCompareExchange64(&g_shm->phone_shuffle_request,LONG64(req),0);
+        radio_web::phone_sessions.store(InterlockedCompareExchange64(&g_shm->phone_status,0,0));
+        InterlockedExchange(&g_shm->activation, static_cast<LONG>((g_selection.current() & 0x7fffffffu) | (radio_web::enabled()?0x80000000u:0u)));
         if (int ms = g_seek_ms.exchange(0)) InterlockedExchangeAdd(&g_shm->seek_ms, ms);
         {
             std::lock_guard<std::mutex> lk(g_mu);
@@ -1180,6 +1354,7 @@ void spotify_start(LogFn log, const SpotifyConfig& cfg)
                 std::lock_guard<std::mutex> state(g_mu);
                 g_state = {};
                 g_cmds.clear();
+                g_phone_shuffle.clear();
                 g_seek_ms = 0;
             }
             if (cap != capture) {
@@ -1210,6 +1385,15 @@ void spotify_set_playback(bool playing, float volume) { g_playback.store({playin
 void spotify_next() { queue(kCmdNext); }
 void spotify_prev() { queue(kCmdPrev); }
 void spotify_seek_by(int ms) { g_seek_ms += ms; }
+int spotify_phone_shuffle(bool youtube){
+    if(youtube!=radio_web::enabled() || GetTickCount64()>=radio_web::phone_scan_until.load())return -1;
+    return PhoneShuffle::value(g_phone_shuffle.observed.load(),shuffle_key(),GetTickCount());
+}
+bool spotify_phone_set_shuffle(bool youtube,bool on){
+    const auto tag=PhoneShuffle::key(g_selection.current(),youtube);
+    if(youtube!=radio_web::enabled() || GetTickCount64()>=radio_web::phone_scan_until.load())return false;
+    return g_phone_shuffle.request(tag,GetTickCount(),on);
+}
 void spotify_set_shuffle(bool on) { queue(on ? kCmdShuffleOn : kCmdShuffleOff); }
 void spotify_repeat(bool on, int times) { queue(on ? kCmdRepeatOn + std::clamp(times, 0, 99) : kCmdRepeatOff); }
 
@@ -1230,6 +1414,8 @@ extern "C" __declspec(dllexport) void CALLBACK SpotifyHelperW(HWND, HINSTANCE, L
     HANDLE game = OpenProcess(SYNCHRONIZE, FALSE, pid);
     if (!game) return;
     if (!map_shared(pid, false)) { CloseHandle(game); return; }
+    uint32_t previous_word=0;
+    radio_web::bound.store(g_shm->web);
     g_in_helper = true;
     g_log = &helper_log;
     g_quit = false;
@@ -1237,7 +1423,17 @@ extern "C" __declspec(dllexport) void CALLBACK SpotifyHelperW(HWND, HINSTANCE, L
     LONG cmd_r = 0;
     while (!InterlockedCompareExchange(&g_shm->shutdown,0,0) && WaitForSingleObject(game, 30) == WAIT_TIMEOUT) {
         g_shm->helper_ms = GetTickCount64();
-        g_selection.receive(static_cast<uint32_t>(InterlockedCompareExchange(&g_shm->activation,0,0)));
+        const uint32_t word=static_cast<uint32_t>(InterlockedCompareExchange(&g_shm->activation,0,0));
+        if (word!=previous_word) {
+            radio_web::bound.store(radio_web::resolve((word & 0x80000000u)!=0));
+            previous_word=word;
+            g_selection.receive(word);
+        }
+        radio_web::phone_scan_until.store(InterlockedCompareExchange64(&g_shm->phone_until,0,0));
+        InterlockedExchange64(&g_shm->phone_shuffle,LONG64(g_phone_shuffle.observed.load()));
+        if(const auto req=InterlockedExchange64(&g_shm->phone_shuffle_request,0))
+            g_phone_shuffle.pending=uint64_t(req);
+        InterlockedExchange64(&g_shm->phone_status,radio_web::phone_sessions.load());
         g_playback.store(SpotifyPlayback::unpack(InterlockedCompareExchange64(&g_shm->playback,0,0)));
         if (const LONG ms = InterlockedExchange(&g_shm->seek_ms, 0)) g_seek_ms += ms;
         while (cmd_r < g_shm->cmd_w) {

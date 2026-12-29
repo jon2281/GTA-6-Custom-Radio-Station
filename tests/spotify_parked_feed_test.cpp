@@ -36,6 +36,8 @@ int main() {
     assert(!game_feed_begin_parked(nullptr));
     game_feed_set_spotify_gain(.25f);
     assert(voice(2) == 0); // no native duplicate while parked
+    assert(!game_feed_read_parked(pcm, 5, 1));
+    game_feed_set_spotify_gain(.91f,1); game_feed_flush(1);
     assert(game_feed_read_parked(pcm, 5) == 5);
     for (int i = 0; i < 5; ++i)
         assert(pcm[2*i] == i+3 && pcm[2*i+1] == -(i+3)); // no second gain
@@ -53,21 +55,21 @@ int main() {
     game_feed_flush();
     assert(!game_feed_read_parked(pcm, 1) && !game_feed_begin_parked(nullptr));
     game_feed_end_parked(true);
-    assert(!g_parked.returning_ms);
+    assert(!F.parked.returning_ms);
 
-    g_hand_cursor = F.written + 1;
+    F.hand_cursor = F.written + 1;
     F.written += 3;
-    g_hand_ms = GetTickCount64() - 1600;
+    F.hand_ms = GetTickCount64() - 1600;
     assert(!game_feed_begin_parked(nullptr));
-    g_hand_ms = GetTickCount64();
+    F.hand_ms = GetTickCount64();
     assert(game_feed_begin_parked(nullptr));
     assert(game_feed_read_parked(pcm, 4) == 2 && !game_feed_read_parked(pcm, 1));
     game_feed_end_parked(false);
     assert(!game_feed_begin_parked(nullptr));
-    g_hand_cursor = F.written + 1;
-    F.written = g_hand_cursor + kTooOld + 1;
+    F.hand_cursor = F.written + 1;
+    F.written = F.hand_cursor + kTooOld + 1;
     assert(!game_feed_begin_parked(nullptr));
-    ++g_hand_cursor;
+    ++F.hand_cursor;
     assert(game_feed_begin_parked(&depth) && depth == 4000);
     game_feed_set_live(false);
     assert(!game_feed_read_parked(pcm, 1) && !game_feed_begin_parked(nullptr));
@@ -91,6 +93,8 @@ int main() {
     assert(!game_feed_start_cabin(nullptr) && !game_feed_begin_parked(nullptr));
     car = F.flush_at;
     assert(voice(2) == 0); // the parked output has it
+    assert(!game_feed_read_parked(pcm, 5, 1));
+    game_feed_set_spotify_gain(.91f,1); game_feed_flush(1);
     assert(game_feed_read_parked(pcm, 5) == 5);
     // The cubic resampler starts each song with two silent frames.
     const int base = pcm[4];

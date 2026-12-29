@@ -1,6 +1,7 @@
 #pragma once
 
 #include "game_audio.hpp"
+#include "spatial_dsp.hpp"
 #include <windows.h>
 #include <mmsystem.h>
 #include <algorithm>
@@ -17,7 +18,7 @@ namespace fm {
 class SpotifyParkedOutput {
     static constexpr unsigned frames = 480;   // 10 ms of stereo at 48 kHz
     static constexpr unsigned cold_attack = 7680; // 160 ms at 48 kHz
-    static constexpr unsigned exit_attack = 1920; // 40 ms over the first four blocks
+    static constexpr unsigned exit_attack = 3840; // smooth 80 ms transition from the car
     struct Block {
         WAVEHDR hdr{};
         int16_t pcm[frames * 2]{};
@@ -29,12 +30,22 @@ class SpotifyParkedOutput {
             return pending;
         }
     };
-    using Queue = std::array<Block, 4>;
+    // 141 ms observed gap + up to one in-flight block. Reserve the full
+    // headroom from the first pump. Growing only after a drain misses that gap.
+    // The speaker consumes the existing feed lead, never waits to fill it.
+    static constexpr size_t queue_blocks = 16;
+    static constexpr unsigned block_ms = frames/48;
+    static_assert(queue_blocks*block_ms==160);
+    using Queue = std::array<Block, queue_blocks>;
+    SpatialDsp dsp_;
+    bool spatial_used_=false;
     std::unique_ptr<Queue> blocks_;
     HWAVEOUT device_ = nullptr;
     enum class State { closed, standby, playing };
     State state_ = State::closed;
     ULONGLONG last_write_ = 0;
+    ULONGLONG last_pump_ = 0;
+    unsigned worst_gap_=0, short_reads_=0;
     unsigned ramp_ = 0, attack_ = cold_attack, queue_drains_ = 0;
     bool queued_ = false, empty_ = true;
     float prior_ = 0.f;
@@ -44,15 +55,23 @@ class SpotifyParkedOutput {
         return false;
     }
     static float smooth(float x) { return x * x * (3.f - 2.f * x); }
-    void apply(int16_t* pcm, size_t count, float target) {
+    void apply(int16_t* pcm, size_t count, float target, const SpatialParams& spatial) {
         // Music volume, per-car offset and boost were applied by the producer.
         if (!ramp_) prior_ = target;
-        for (size_t i = 0; i < count; ++i) {
+        auto level=[&](size_t i) {
             const float t = smooth(float(i + 1) / float(count));
             float gain = prior_ + (target - prior_) * t;
             if (ramp_ < attack_) gain *= smooth(float(ramp_++) / float(attack_ - 1));
-            for (size_t c = 0; c < 2; ++c)
-                pcm[2*i+c] = int16_t(std::lround(pcm[2*i+c] * gain));
+            return gain;
+        };
+        // Only the local parked reader needs these effects. The game's own
+        // decoder and positional mixer already handle powered car speakers.
+        if(spatial.active || spatial_used_) {
+            spatial_used_=true;
+            dsp_.process(pcm,count,spatial,level);
+        } else for(size_t i=0;i<count;++i) {
+            const float gain=level(i);
+            for(size_t c=0;c<2;++c)pcm[2*i+c]=int16_t(std::lround(pcm[2*i+c]*gain));
         }
         prior_ = target;
     }
@@ -78,6 +97,9 @@ public:
         if (prepared()) return true;
         if (device_) close();
         if (device_) return false;
+        // Allocate filters only at standby. Never allocate during a pump.
+        try { dsp_=SpatialDsp{}; dsp_.prepare(48000); spatial_used_=false; }
+        catch(const std::bad_alloc&){return false;}
         blocks_.reset(new (std::nothrow) Queue{});
         if (!blocks_) return false;
         WAVEFORMATEX fmt{};
@@ -108,6 +130,8 @@ public:
     unsigned fade_ms() const { return attack_ / 48; }
     bool submitted() const { return queued_; }
     unsigned queue_drains() const { return queue_drains_; }
+    unsigned worst_gap_ms() const {return worst_gap_;}
+    unsigned short_reads() const {return short_reads_;}
 
     bool open(Start start = Start::fresh) {
         if (active()) return true;
@@ -117,7 +141,9 @@ public:
         if (!prepare()) return false;
         attack_ = warm ? exit_attack : cold_attack;
         queued_ = false;
+        empty_ = true;
         queue_drains_ = 0;
+        last_pump_=0; worst_gap_=short_reads_=0;
         ramp_ = 0;
         prior_ = 0.f;
         last_write_ = GetTickCount64();
@@ -125,25 +151,35 @@ public:
         return true;
     }
 
-    // Called every 5-8 ms. Each call submits at most four blocks, with no
-    // silence inserted on a short read. A dry ring or stuck device times out.
-    bool pump(float envelope) {
+    // Called every 5-8 ms. Never pad short reads or wait for a full queue.
+    // A dry ring or stuck device times out.
+    bool pump(float envelope, int feed = 0, const SpatialParams& spatial = {}) {
         if (!active()) return false;
+        const auto now=GetTickCount64();
+        if(last_pump_ && now>=last_pump_)
+            worst_gap_=(std::max)(worst_gap_,unsigned((std::min)(ULONGLONG(60000),now-last_pump_)));
+        last_pump_=now;
         const float target = std::isfinite(envelope) ? std::clamp(envelope, 0.f, 1.f) : 0.f;
         // Count only transitions to empty before a refill, never normal
         // shutdown/drain. A drained software queue is not proof of a dropout.
-        if (queued_ && !empty_ && !pending()) {
+        if (!empty_ && !pending()) {
             ++queue_drains_;
             empty_ = true;
         }
+        bool paused = false;
         for (auto& b : *blocks_) {
             if (b.busy()) continue;
-            const size_t count = game_feed_read_parked(b.pcm, frames);
+            const size_t count = game_feed_read_parked(b.pcm, frames, feed);
+            if (count<frames) ++short_reads_;
             if (!count) break;
             if (count > frames) return fail();
-            apply(b.pcm, count, target);
+            apply(b.pcm, count, target, spatial);
             b.hdr.dwBufferLength = DWORD(count * 2 * sizeof(int16_t));
             b.hdr.dwFlags &= ~WHDR_DONE;
+            // Prime an empty queue in one batch so playback can't
+            // outrun the first write. Drivers without pause still stream.
+            if (empty_)
+                paused = waveOutPause(device_) == MMSYSERR_NOERROR;
             if (waveOutWrite(device_, &b.hdr, sizeof(WAVEHDR)) != MMSYSERR_NOERROR)
                 return fail();
             b.pending = queued_ = true;
@@ -151,6 +187,7 @@ public:
             last_write_ = GetTickCount64();
             if (count < frames) break;
         }
+        if (paused && waveOutRestart(device_) != MMSYSERR_NOERROR) return fail();
         if (GetTickCount64() - last_write_ >= 500) return fail();
         return true;
     }
@@ -160,7 +197,9 @@ public:
         if (!device_) return;
         if (drain) {
             const auto start = GetTickCount64();
-            while (pending() && GetTickCount64() - start < 80) Sleep(1);
+            // Allow the driver one completion notification after the last
+            // queued block. close(false) always skips this wait.
+            while (pending() && GetTickCount64() - start < queue_blocks*block_ms+20) Sleep(1);
         }
         // Do not sleep on pause, shutdown or write failure. If a driver
         // refuses to return a header, keep its storage for the next close.

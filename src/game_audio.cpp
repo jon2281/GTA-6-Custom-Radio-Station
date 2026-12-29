@@ -1,5 +1,6 @@
 // game_audio.cpp  --  see game_audio.hpp.
 #include "game_audio.hpp"
+#include "windows_dj.hpp"
 
 #include <windows.h>
 
@@ -25,6 +26,17 @@ std::atomic<float> g_feed_boost{1.0f};
 constexpr float kCeiling = 0.95f;
 const float kLimRelease = 1.0f - std::exp(-1.0f / (0.25f * 48000.0f));
 
+// Vice Air's presenter has one playhead. Other stations can keep filling while the
+// player listens, but only the selected station may mix or measure this broadcast.
+std::atomic<int> g_dj_feed{0};
+std::mutex g_dj_mu;
+constexpr uint64_t kTooOld = kRate * 4;
+struct Parked {
+    bool active = false;
+    uint64_t cursor = 0;
+    unsigned long long returning_ms = 0;
+};
+
 // One station's buffer.
 struct Feed {
     std::mutex mu;
@@ -38,26 +50,17 @@ struct Feed {
     std::atomic<bool> reader_on{false};
     std::atomic<uint64_t> reader_cursor{0};
     std::atomic<unsigned long long> last_heard{0};
+    // Keep the handoff on this ring. A concurrent station change must never
+    // read, clear or duck a different station's audio.
+    bool live = false, playlist = false, cabin_available = false;
+    Parked parked;
+    uint64_t hand_cursor = 0;
+    unsigned long long hand_ms = 0;
+    std::atomic<float> spotify_gain{1.0f};
     float last_gain = 1.0f;          // the live gain at the end of the last read (under mu)
 };
 Feed g_feeds[kFeeds];
 Feed& feed_of(int f) { return g_feeds[(f >= 0 && f < kFeeds) ? f : 0]; }
-
-// ---- Spotify in cars (PR #124), Custom's buffer (feed 0) only; under its mu ----
-constexpr uint64_t kTooOld = kRate * 4;          // a parked position further behind than this is dropped
-std::atomic<bool> g_live{false};
-std::atomic<int> g_live_feed{0};                 // the buffer the live source (the app's recording) goes into
-Feed& live_feed() { return feed_of(g_live_feed.load()); }
-std::atomic<float> g_spotify_gain{1.0f};
-struct Parked {
-    bool active = false;
-    uint64_t cursor = 0;                 // the parked output's next frame
-    unsigned long long returning_ms = 0; // ended with resume: Custom's voices go on from cursor
-};
-Parked g_parked;
-bool g_cabin_available = false;          // armed by a fresh song / skip, until a voice reads
-uint64_t g_hand_cursor = 0;              // where Custom's voices last read, and when
-unsigned long long g_hand_ms = 0;
 
 } // namespace
 
@@ -71,6 +74,17 @@ bool game_audio_install(LogFn log)
 void game_audio_uninstall() { g_on = false; }
 
 void game_feed_set_boost_db(float db) { g_feed_boost = std::pow(10.0f, std::clamp(db, -12.0f, 18.0f) / 20.0f); }
+
+void game_feed_set_dj(int feed)
+{
+    if (feed < 0 || feed >= kFeeds) feed = -1;
+    if (g_dj_feed.load() == feed) return;
+    std::lock_guard<std::mutex> handover(g_dj_mu);
+    if (g_dj_feed.exchange(feed) != feed) {
+        dj::host.silence();
+        dj::music_energy = 0.f;
+    }
+}
 
 void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain, int feed)
 {
@@ -90,6 +104,26 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain,
     for (size_t i = 0; i < frames * 2; ++i) F.work[old * 2 + i] = in[i] * k;
     const size_t total = F.work.size() / 2;
     const double step = (double)rate / kRate;
+    std::unique_lock<std::mutex> presenter(g_dj_mu, std::defer_lock);
+    bool speaking = false;
+    if (g_dj_feed.load() == feed && presenter.try_lock()) {
+        if (g_dj_feed.load() == feed) {
+            speaking = dj::host.begin_block();
+            if (!speaking) {
+                // No song history or PCM leaves the mixer. Measure ~1/32 of the samples.
+                double squares = 0;
+                for (size_t i = 0; i < frames; i += 32) {
+                    const float x = in[2*i] / 32768.f;
+                    squares += x * x;
+                }
+                const float rms = float(std::sqrt(squares / ((frames + 31) / 32)));
+                const float old = dj::music_energy.load(std::memory_order_relaxed);
+                dj::music_energy.store(old + (rms - old) * (std::min)(1.f, float(frames) / (rate * 6.f)),
+                                       std::memory_order_relaxed);
+            }
+        }
+        if (!speaking) presenter.unlock();
+    }
     // Cubic (Catmull-Rom) resampling to 48 kHz.
     while (F.in_pos + 2.0 < (double)total) {
         const size_t i = (size_t)F.in_pos;
@@ -104,6 +138,7 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain,
             const float d = -0.5f * y0 + 0.5f * y2;
             out[c] = (((a * t + b) * t + d) * t + y1) * boost;
         }
+        if (speaking) speaking = dj::host.mix(out, gain * boost);
         const float peak = (std::max)(std::fabs(out[0]), std::fabs(out[1]));
         const float want = peak > kCeiling ? kCeiling / peak : 1.0f;
         F.lim_gain = want < F.lim_gain ? want : F.lim_gain + (want - F.lim_gain) * kLimRelease;
@@ -123,10 +158,10 @@ void game_feed_flush(int feed)
     std::lock_guard<std::mutex> lk(F.mu);
     F.flush_at = F.written;
     F.in_rate = 0;   // the next push starts afresh: no interpolation history from the song before
-    if (&F == &live_feed()) {
-        g_parked = {};
-        g_cabin_available = true;
-    }
+    F.parked = {};
+    F.cabin_available = true;
+    F.hand_cursor = F.hand_ms = 0;
+    F.last_gain = F.spotify_gain.load();
 }
 
 uint64_t game_feed_reader_start(unsigned lead_frames, int feed)
@@ -140,12 +175,11 @@ uint64_t game_feed_reader_start(unsigned lead_frames, int feed)
 size_t game_feed_peek(uint64_t* cursor, int16_t* out, size_t max_frames, int feed)
 {
     Feed& F = feed_of(feed);
-    const bool custom = &F == &live_feed();   // the live source's station (Custom's unless many stations)
     std::lock_guard<std::mutex> rl(F.mu);
-    if (custom && g_parked.active) return 0;   // the parked car's output has the music now
-    if (custom && g_parked.returning_ms) {
+    if (F.parked.active) return 0;   // the parked car's output has the music now
+    if (F.parked.returning_ms) {
         // Back from the parked output: Custom's voices go on where it got to (flush_at was set there).
-        g_parked = {};
+        F.parked = {};
     }
     const uint64_t asked = *cursor;
     if (*cursor < F.flush_at) *cursor = F.flush_at;                          // a skip: straight to the new audio
@@ -155,8 +189,8 @@ size_t game_feed_peek(uint64_t* cursor, int16_t* out, size_t max_frames, int fee
     if (n > max_frames) n = max_frames;
     // Spotify's live gain (dialogue, parked car), ramped over at most 5 ms from the last read's (not after a jump:
     // that is new audio anyway).
-    const bool live = custom && g_live.load();
-    const float level = live ? g_spotify_gain.load() : 1.0f;
+    const bool live = F.live || F.playlist;
+    const float level = live ? F.spotify_gain.load() : 1.0f;
     const float from = live && *cursor == asked ? F.last_gain : level;
     const size_t ramp = (std::min)(n, (size_t)(kRate / 200));
     for (size_t i = 0; i < n; ++i) {
@@ -166,10 +200,10 @@ size_t game_feed_peek(uint64_t* cursor, int16_t* out, size_t max_frames, int fee
             out[i * 2 + c] = (int16_t)std::lround(std::clamp(F.ring[k + c] * a, -1.0f, 1.0f) * 32767.0f);
     }
     F.last_gain = level;
-    if (custom && n) {
-        g_cabin_available = false;
-        g_hand_cursor = *cursor + n;
-        g_hand_ms = GetTickCount64();
+    if (live && n) {
+        F.cabin_available = false;
+        F.hand_cursor = *cursor + n;
+        F.hand_ms = GetTickCount64();
     }
     return n;
 }
@@ -181,11 +215,12 @@ void game_feed_set_reader(uint64_t cursor, bool on, int feed)
     F.reader_on = on;
 }
 
-long long game_feed_reader_ahead(uint64_t cursor, int feed)
+long long game_feed_reader_ahead(uint64_t cursor, int feed, FeedStatus* status)
 {
     Feed& F = feed_of(feed);
     std::lock_guard<std::mutex> rl(F.mu);
-    if (&F == &live_feed() && g_parked.active) return 0;   // nothing for Custom's voices while parked
+    if (status) *status = {F.live, F.parked.active, F.parked.returning_ms != 0};
+    if (F.parked.active) return 0;   // nothing for Custom's voices while parked
     if (cursor < F.flush_at) cursor = F.flush_at;   // a skip: only the new audio counts
     return F.written > cursor ? (long long)(F.written - cursor) : 0;
 }
@@ -200,8 +235,11 @@ uint64_t game_feed_written(int feed)
 long long game_feed_depth(int feed)
 {
     Feed& F = feed_of(feed);
-    if (!F.reader_on.load()) return -1;
     std::lock_guard<std::mutex> rl(F.mu);
+    // A paused car decoder cannot clock a playlist. Pace against the parked reader instead.
+    if (F.playlist && F.parked.active && F.parked.cursor <= F.written)
+        return (long long)(F.written - F.parked.cursor);
+    if (!F.reader_on.load()) return -1;
     uint64_t from = F.reader_cursor.load();
     if (from < F.flush_at) from = F.flush_at;
     return F.written > from ? (long long)(F.written - from) : 0;
@@ -216,71 +254,80 @@ bool game_audio_custom_heard(unsigned ms, int feed)
 }
 
 // ---- Spotify in cars (PR #124 by jon2281), ported to the native radio's buffer ----
-void game_feed_set_spotify_gain(float gain)
+void game_feed_set_spotify_gain(float gain, int feed)
 {
-    g_spotify_gain = std::isfinite(gain) ? std::clamp(gain, 0.0f, 1.0f) : 1.0f;
+    feed_of(feed).spotify_gain = std::isfinite(gain) ? std::clamp(gain, 0.0f, 1.0f) : 1.0f;
 }
 
 void game_feed_set_live(bool on, int feed)
 {
-    if (on && feed != g_live_feed.load()) {
-        std::lock_guard<std::mutex> lk(live_feed().mu);
-        g_parked = {};
-        g_cabin_available = false;
-        g_live_feed = (feed >= 0 && feed < kFeeds) ? feed : 0;
-    }
-    if (g_live.exchange(on) == on) return;
-    Feed& F = live_feed();
+    Feed& F = feed_of(feed);
     std::lock_guard<std::mutex> lk(F.mu);
-    g_parked = {};
-    if (!on) g_cabin_available = false;
+    if (F.live == on) return;
+    F.live = on;
+    F.parked = {};
+    if (!on) F.cabin_available = false;
 }
 
-bool game_feed_begin_parked(unsigned* depth_ms, unsigned* cursor_age_ms)
+void game_feed_set_playlist_car(bool on, int feed)
+{
+    Feed& F = feed_of(feed);
+    std::lock_guard<std::mutex> lk(F.mu);
+    F.playlist = on;
+    if (!on) F.parked = {};
+}
+
+bool game_feed_begin_parked(unsigned* depth_ms, unsigned* cursor_age_ms, int feed)
 {
     if (cursor_age_ms) *cursor_age_ms = 0;
     if (depth_ms) *depth_ms = 0;
-    Feed& F = live_feed();
+    Feed& F = feed_of(feed);
     std::lock_guard<std::mutex> lk(F.mu);
-    if (!g_on.load() || !g_live.load() || g_parked.active) return false;
+    if (!g_on.load() || (!F.live && !F.playlist) || F.parked.active) return false;
     // A fast second exit can come before Custom's voices read again after the last one.
-    const uint64_t at = g_parked.returning_ms ? g_parked.cursor : g_hand_cursor;
-    const unsigned long long last = g_parked.returning_ms ? g_parked.returning_ms : g_hand_ms;
+    uint64_t at = F.parked.returning_ms ? F.parked.cursor : F.hand_cursor;
+    const unsigned long long last = F.parked.returning_ms ? F.parked.returning_ms : F.hand_ms;
     const unsigned long long age = last ? GetTickCount64() - last : ~0ull;
-    if (!last || age > 1500 || at < F.flush_at || (!g_parked.returning_ms && at == F.flush_at) || at >= F.written ||
-        F.written - at > kTooOld)
-        return false;
-    if (cursor_age_ms) *cursor_age_ms = unsigned(age);
-    g_parked = {true, at, 0};
-    g_cabin_available = false;
+    if (F.playlist) {
+        // A paused playlist keeps its sample position. No decoder yet? Only use
+        // samples from the current playlist, bounded by the most recent flush.
+        if (F.written <= F.flush_at) return false;
+        if (!last || at < F.flush_at || at > F.written || F.written - at > kTooOld)
+            at = (std::max)(F.flush_at, F.written > kLead ? F.written - kLead : uint64_t(0));
+        if (at == F.written) return false;
+    } else if (!last || age > 1500 || at < F.flush_at || (!F.parked.returning_ms && at == F.flush_at) ||
+               at >= F.written || F.written - at > kTooOld) return false;
+    if (cursor_age_ms && last) *cursor_age_ms = unsigned(age);
+    F.parked = {true, at, 0};
+    F.cabin_available = false;
     if (depth_ms) *depth_ms = unsigned((F.written - at) * 1000 / kRate);
     return true;
 }
 
-bool game_feed_start_cabin(unsigned* depth_ms)
+bool game_feed_start_cabin(unsigned* depth_ms, int feed)
 {
     constexpr unsigned lead_ms = 360;
     constexpr uint64_t lead = kRate * lead_ms / 1000;
     if (depth_ms) *depth_ms = 0;
-    Feed& F = live_feed();
+    Feed& F = feed_of(feed);
     std::lock_guard<std::mutex> lk(F.mu);
     // Only a real read by one of Custom's voices uses up the fresh start.
-    if (!g_on.load() || !g_live.load() || !g_cabin_available || g_parked.active || g_parked.returning_ms ||
+    if (!g_on.load() || !F.live || !F.cabin_available || F.parked.active || F.parked.returning_ms ||
         F.written - F.flush_at < lead)
         return false;
-    g_parked = {true, F.written - lead, 0};
-    g_cabin_available = false;
+    F.parked = {true, F.written - lead, 0};
+    F.cabin_available = false;
     if (depth_ms) *depth_ms = lead_ms;
     return true;
 }
 
-size_t game_feed_read_parked(int16_t* stereo, size_t frames)
+size_t game_feed_read_parked(int16_t* stereo, size_t frames, int feed)
 {
     if (!stereo || !frames) return 0;
-    Feed& F = live_feed();
+    Feed& F = feed_of(feed);
     std::lock_guard<std::mutex> lk(F.mu);
-    if (!g_parked.active || !g_live.load() || !g_on.load() || F.ring.empty()) return 0;
-    uint64_t& at = g_parked.cursor;
+    if (!F.parked.active || (!F.live && !F.playlist) || !g_on.load() || F.ring.empty()) return 0;
+    uint64_t& at = F.parked.cursor;
     if (at < F.flush_at || at >= F.written || F.written - at > kTooOld) return 0;
     const size_t count = (std::min)(frames, size_t(F.written - at));
     for (size_t i = 0; i < count; ++i, ++at) {
@@ -290,19 +337,19 @@ size_t game_feed_read_parked(int16_t* stereo, size_t frames)
     return count;
 }
 
-void game_feed_end_parked(bool resume_native)
+void game_feed_end_parked(bool resume_native, int feed)
 {
-    Feed& F = live_feed();
+    Feed& F = feed_of(feed);
     std::lock_guard<std::mutex> lk(F.mu);
-    if (!g_parked.active && !g_parked.returning_ms) return;
-    if (resume_native && !g_parked.active) return;
-    const uint64_t at = g_parked.cursor;
-    if (resume_native && g_live.load() && g_on.load() && at >= F.flush_at && at <= F.written && F.written - at <= kTooOld) {
+    if (!F.parked.active && !F.parked.returning_ms) return;
+    if (resume_native && !F.parked.active) return;
+    const uint64_t at = F.parked.cursor;
+    if (resume_native && (F.live || F.playlist) && g_on.load() && at >= F.flush_at && at <= F.written && F.written - at <= kTooOld) {
         F.flush_at = at;   // Custom's voices go on from here (none was further: they got nothing while parked)
-        g_parked = {false, at, GetTickCount64()};
+        F.parked = {false, at, GetTickCount64()};
     } else {
         F.flush_at = F.written;
-        g_parked = {};
+        F.parked = {};
     }
 }
 

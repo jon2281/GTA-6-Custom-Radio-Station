@@ -48,12 +48,33 @@ struct SpotifyResumeLevel {
     unsigned position = 0;
     double mean_square = -1.0;
     double gain = 1.0;
+    // A skip can reconnect the same player with very different material.
+    // Compare the new lead-in with the inherited gain during the existing
+    // fade. No history, filenames or PCM samples are kept by this check.
+    unsigned lead_frames = 0;
+    double lead_energy = 0.0;
+    double inherited = 1.0;
     void begin(bool same_player) {
         position = 0;
         if (!same_player) { mean_square = -1.0; gain = 1.0; }
+        lead_frames = 0;
+        lead_energy = 0.0;
+        inherited = gain;
     }
     void observe(double power, unsigned frames, bool stable, double target) {
         if (!stable || !std::isfinite(power) || power <= 1e-6 || !frames) return;
+        if (position < ramp_frames && inherited > 1.0 && gain > 1.0) {
+            lead_energy += power * frames;
+            lead_frames += frames;
+            // Require 30 ms of usable input. If retaining the old boost
+            // would overshoot by more than 3 dB, discard only the excess.
+            // A same-level pause/resume keeps its learned gain.
+            if (lead_frames >= 1440 && lead_energy*gain*gain > 2.0*target*target*lead_frames) {
+                const double fresh = lead_energy / lead_frames;
+                mean_square = (std::max)(mean_square, fresh);
+                gain = (std::min)(gain, (std::max)(1.0, target / std::sqrt(fresh)));
+            }
+        }
         const double alpha = (std::min)(1.0, frames / (48000.0 * 4.0));
         mean_square = mean_square < 0 ? power : mean_square + (power - mean_square) * alpha;
         const double wanted = std::clamp(target / std::sqrt(mean_square), 0.5, 16.0);

@@ -1,4 +1,26 @@
 // Game tick integration. All UI, persistence and source mutations are serialized on the tick.
+using fm::menu::MenuNextTrack;
+using fm::menu::MenuPrevTrack;
+using fm::menu::MenuPlayPause;
+using fm::menu::MenuNextSource;
+using fm::menu::MenuPrevSource;
+using fm::menu::MenuRepeat;
+std::atomic<unsigned> g_menu_transport{0};
+// Wait for an unpaused tick so the game's own pause logic cannot undo a button press.
+static std::string queue_menu_transport(fm::menu::TransportCommand command) {
+    unsigned before=g_menu_transport.load();
+    for(;;){
+        unsigned next=before;
+        if(command==MenuPlayPause || command==MenuRepeat) next^=command;
+        else if(command==MenuNextTrack || command==MenuPrevTrack)
+            next=(before & ~(MenuNextTrack|MenuPrevTrack)) | command;
+        else if(command==MenuNextSource || command==MenuPrevSource)
+            next=(before & ~(MenuNextSource|MenuPrevSource)) | command;
+        else return "Unknown player action.";
+        if(g_menu_transport.compare_exchange_weak(before,next))
+            return (next & command) ? "Queued for when you resume." : (command==MenuRepeat?"Repeat cancelled.":"Play / pause cancelled.");
+    }
+}
 std::string key_label(int vk) {
     if (!vk)
         return "Off";
@@ -325,6 +347,8 @@ static std::string confirmed_window_close() {
 }
 void setup_radio_menu() {
     auto &a = g_menu.act;
+    g_menu_transport.store(0);
+    a.transport=queue_menu_transport;
     if(g_cfg.exit_game_menu) a.request_exit_game=confirmed_window_close;
     else a.request_exit_game={};
     a.load = [](auto &m) {

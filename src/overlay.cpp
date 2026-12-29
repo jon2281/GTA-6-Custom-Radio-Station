@@ -800,6 +800,34 @@ void run()
 
 } // namespace
 
+// HUD thread only. Keep a single texture, update it when a new decoded cover is ready.
+// This uses the same VISE image surface as the radio's Now Playing overlay.
+bool phone_cover(const std::shared_ptr<const CoverImage>& img,float x,float y,float w,float h){
+    const auto* b=g_bridge.load();
+    if(!b || b->size<offsetof(UiBridge,destroy_canvas)+sizeof(void*) ||
+       !b->create_canvas || !b->update_canvas || !b->draw_canvas || !b->destroy_canvas ||
+       !img || img->w<=0 || img->h<=0 || img->w>4096 || img->h>4096 ||
+       img->rgba.size()!=size_t(img->w)*img->h*4 || w<=0 || h<=0)return false;
+    static const UiBridge* bridge=nullptr;
+    static uint32_t id=0;
+    static int width=0,height=0;
+    static std::weak_ptr<const CoverImage> uploaded;
+    if(b!=bridge){id=0;bridge=b;uploaded.reset();}
+    if(!id || width!=img->w || height!=img->h){
+        if(id)b->destroy_canvas(b->ctx,id);
+        width=img->w;height=img->h;
+        id=b->create_canvas(b->ctx,width,height);uploaded.reset();
+    }
+    if(!id)return false;
+    if(uploaded.lock()!=img){
+        if(!b->update_canvas(b->ctx,id,img->rgba.data(),img->rgba.size(),uint32_t(width)*4))return false;
+        uploaded=img;
+    }
+    const float k=(std::min)(w/width,h/height);
+    return b->draw_canvas(b->ctx,id,x+(w-k*width)*.5f,y+(h-k*height)*.5f,
+                          width*k,height*k,1.f,1.f,1.f,1.f)!=0;
+}
+
 void* overlay_game_window()
 {
     HWND g = nullptr;

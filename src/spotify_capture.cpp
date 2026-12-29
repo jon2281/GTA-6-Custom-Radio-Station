@@ -3,6 +3,7 @@
 #endif
 #include "spotify_capture.hpp"
 #include "capture_rate.hpp"
+#include "mixer_probe.hpp"
 #include "apple_music.hpp"
 #include "spotify.hpp"
 
@@ -16,6 +17,7 @@
 #include <audioclientactivationparams.h>
 #include <tlhelp32.h>
 #include <wrl/implements.h>
+#include "radio_web.hpp"
 
 #include <algorithm>
 #include <atomic>
@@ -54,11 +56,12 @@ std::thread g_thread;
 // 1 = Spotify, 2 = Apple Music, 3 = TIDAL, 4 = any media app (#113).
 int clamp_target(int t) { return t >= 2 && t <= 4 ? t : 1; }
 const char* target_tag(int t) { return t == 2 ? "apple" : t == 3 ? "tidal" : t == 4 ? "media" : "spotify"; }
-const char* target_name(int t) { return t == 2 ? "Apple Music" : t == 3 ? "TIDAL" : t == 4 ? "the media app" : "Spotify"; }
+const char* target_name(int t) { return t == 2 ? "Apple Music" : t == 3 ? "TIDAL" : t == 4 ? "the media app" : radio_web::enabled() ? "YouTube Music" : "Spotify"; }
 
 bool is_target_exe(int target, const wchar_t* exe)
 {
     if (!exe) return false;
+    if (target == 1 && radio_web::enabled()) return !_wcsicmp(exe,L"chrome.exe");
     if (target == 2) return apple_is_capture_exe(exe);
     if (target == 4) return !g_media_exe.empty() && !_wcsicmp(exe, g_media_exe.c_str());
     // TIDAL.exe is the app; its sound plays in the child TIDALPlayer.exe (inside the same tree).
@@ -124,6 +127,7 @@ float media_mixer_volume(int target, DWORD* out_pid = nullptr)
             }
             const wchar_t* name = wcsrchr(path, L'\\');
             if (!name || !is_target_exe(target, name + 1)) continue;
+            if (target == 1 && radio_web::enabled() && !radio_web::owns(pid)) continue;
             ComPtr<ISimpleAudioVolume> vol;
             if (FAILED(c.As(&vol))) continue;
             float v = 0.f;
@@ -147,8 +151,24 @@ float media_mixer_volume(int target, DWORD* out_pid = nullptr)
 // For Apple Music (Microsoft Store), audio is produced by AMPLibraryAgent.exe in a separate
 // process tree from AppleMusic.exe, so prefer any process that actually owns an audio session,
 // then AMPLibraryAgent.exe, then AppleMusic.exe / iTunes.exe.
-DWORD media_root(int target)
+DWORD media_root(int target, MixerReading& initial)
 {
+    if (target==1 && radio_web::enabled()) {
+        DWORD audio=0;
+        // Reuse the initial, pre-capture lookup while the worker starts.
+        initial.measured=GetTickCount64();
+        initial.volume=media_mixer_volume(target,&audio);
+        initial.pid=audio;
+        initial.duration=GetTickCount64()-initial.measured;
+        return initial.volume>=0 && audio && radio_web::owns(audio) ? audio : 0;
+    }
+    if (target == 4 && g_media_exe == L"chrome.exe") {
+        // Chrome may have multiple independent process trees. Never guess
+        // the first root or take the dedicated RadioWeb window as Media app.
+        if (radio_web::from_shortcut().pid) return 0;
+        DWORD session_pid = 0;
+        return media_mixer_volume(target, &session_pid) >= 0.f ? session_pid : 0;
+    }
     if (target == 2) {
         DWORD session_pid = 0;
         if (media_mixer_volume(target, &session_pid) >= 0.f && session_pid) return session_pid;
@@ -322,11 +342,28 @@ void run()
     std::vector<int16_t> pcm;
     double lvl_ms = -1.0;   // recent loudness (mean square), -1 = not measured yet
     double agc = 4.0;       // gain towards a normal music level (starts at +12 dB)
+    // Private counters only. No PCM, song information or paths in diagnostics.
+    ULONGLONG process_check=0, last_delivery=0, max_gap=0, max_scan=0, scan_next=0;
+    unsigned discontinuities=0, timestamp_errors=0, behind=0;
+    MixerProbe web_probe;
+    MixerReading initial{};
+    radio_web::Binding session_binding{};
+    std::uint64_t client_generation=0;
+    bool worker_started=false;
+    unsigned stale_scans=0;
+    bool stale=false;
+    DWORD measured_pid=0;
     CaptureRate cap_rate;   // the rate the recording really arrives at (#118)
     LARGE_INTEGER qpf{};
     QueryPerformanceFrequency(&qpf);
     auto close = [&] {
+        web_probe.cancel();
+        initial={}; session_binding={};
+        stale=false; stale_scans=0;
         cap_rate.gap();
+        last_delivery=0; scan_next=0;
+        discontinuities=timestamp_errors=behind=0;
+        max_scan=max_gap=0;
         if (client) client->Stop();
         cap.Reset();
         client.Reset();
@@ -396,9 +433,49 @@ void run()
         if (!client) {
             if (now < retry_at) { Sleep(50); continue; }
             retry_at = now + 2000;
-            pid = media_root(target);
+            const bool web=target==1 && radio_web::enabled();
+            session_binding=web ? radio_web::bound.load() : radio_web::Binding{};
+            initial={};
+            pid = media_root(target, initial);
+            if (web && pid) {
+                if (!radio_web::same_binding(session_binding,radio_web::bound.load())) {pid=0;continue;}
+                if(!worker_started) {
+                    try {
+                        web_probe.start([](std::uint64_t) {
+                            MixerReading result{};
+                            if(FAILED(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return result;
+                            struct ComScope { ~ComScope(){CoUninitialize();} } com;
+                            const auto before=radio_web::bound.load();
+                            DWORD owner=0;
+                            result.measured=GetTickCount64();
+                            const float level=media_mixer_volume(1,&owner);
+                            result.duration=GetTickCount64()-result.measured;
+                            if (owner && radio_web::same_binding(before,radio_web::bound.load()) &&
+                                radio_web::owns(owner,before)) {
+                                result.pid=owner;
+                                result.volume=level;
+                            }
+                            return result;
+                        });
+                        worker_started=true;
+                    } catch (...) {
+                        if(g_log)g_log("vice-air R5.4: mixer worker unavailable, using synchronous check");
+                    }
+                }
+                ++client_generation;
+                vol_at=0;
+            }
             if (!pid) { Sleep(50); continue; }
             HRESULT why = S_OK;
+            // Each capture source gets its own rate estimate. Preserve it on a same-player restart.
+            if(pid!=measured_pid) {
+                cap_rate = CaptureRate{};
+                measured_pid = pid;
+                if (target == 1) spotify_level.begin(false);
+                scale = {};
+                vol_at = 0;
+                vol = -1.f;
+            }
             client = open_capture(pid, &why);
             if (client && SUCCEEDED(why = client->GetService(IID_PPV_ARGS(&cap))) && SUCCEEDED(why = client->Start())) {
                 {
@@ -423,12 +500,50 @@ void run()
         }
         // The app's actual mixer volume: the recording is turned back up by it. Only while it really is
         // turned down (never a loud burst while the volume changes).
-        if (now >= vol_at) {
-            vol_at = now + 200;
+        const bool web_client = target==1 && session_binding.pid;
+        if (target==1 && !radio_web::same_binding(session_binding,radio_web::bound.load())) {
+            close(); retry_at=0; continue;
+        }
+        const bool async_web = web_client && worker_started;
+        const bool due = now >= vol_at;
+        if (due) vol_at=now+200;
+        if (async_web || due) {
             DWORD session_pid = 0;
-            vol = media_mixer_volume(target, &session_pid);
+            if (async_web) {
+                if (due) web_probe.request(client_generation);
+                MixerReading current{};
+                const auto read_at=GetTickCount64();
+                bool valid=web_probe.read(client_generation,read_at,current);
+                if (valid) initial={};
+                else if (initial.measured && read_at>=initial.measured && read_at-initial.measured<=500) {
+                    current=initial;
+                    valid=true;
+                }
+                if (valid) {
+                    max_scan=(std::max)(max_scan,current.duration);
+                    session_pid=current.pid;
+                    vol=current.volume;
+                    stale=false;
+                } else {
+                    if(!stale) ++stale_scans;
+                    stale=true;
+                    vol=-1.f; // no amplification with missing volume information
+                    session_pid=pid;
+                }
+            } else {
+                const auto before_scan=GetTickCount64();
+                vol=media_mixer_volume(target,&session_pid);
+                max_scan=(std::max)(max_scan,GetTickCount64()-before_scan);
+            }
             // For Apple Music, audio comes from a separate process (AMPLibraryAgent.exe). If we attached
             // to AppleMusic.exe before AMPLibraryAgent.exe opened a session, switch loopback to it now.
+            if (web_client && (session_pid!=pid || (due && !radio_web::owns(pid,session_binding)))) {
+                close(); retry_at=0; continue;
+            }
+            if (target == 4 && g_media_exe == L"chrome.exe" &&
+                (session_pid != pid || radio_web::from_shortcut().pid)) {
+                close(); retry_at = 0; continue;
+            }
             if (target == 2 && session_pid && session_pid != pid) {
                 close();
                 retry_at = 0;
@@ -459,7 +574,10 @@ void run()
                 }
             }
         }
-        Sleep(10);
+        // Drain immediately after a slow session check. Leave more room for
+        // scheduler jitter on the two desktop players sharing the live feed.
+        if (target!=1) Sleep(10);
+        else if (GetTickCount64()-now < 5) Sleep(5);
         UINT32 pkt = 0;
         while (g_run.load() && g_on.load()) {
             if (FAILED(cap->GetNextPacketSize(&pkt))) { failed(); close(); break; }
@@ -470,6 +588,7 @@ void run()
             HRESULT hr = cap->GetBuffer(&data, &frames, &flags, nullptr, nullptr);
             if (FAILED(hr)) { failed(); close(); break; }
             bool signal = false;
+            bool fade_done = false;
             pcm.assign((size_t)frames * 2, 0);
             if (data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT) && vol > 0.f && vol <= 0.02f && frames) {
                 // Automatic level: Spotify's own volume slider and its loudness evening-out make it much
@@ -499,6 +618,7 @@ void run()
                 // During uncertain mixer transitions, never boost normal-level input.
                 const float k = divisor == 1.f ? (std::min)(1.f, (float)agc * boost)
                                                : (float)agc * boost / divisor;
+                const bool fading = target == 1 && spotify_level.position < SpotifyResumeLevel::ramp_frames;
                 float fade = 1.f;
                 for (size_t i = 0; i < pcm.size(); ++i) {
                     if (target == 1 && (i & 1) == 0) fade = spotify_level.next(signal);
@@ -508,28 +628,56 @@ void run()
                     if (a > 0.8f) x = std::copysign(0.8f + 0.2f * std::tanh((a - 0.8f) / 0.2f), x);
                     pcm[i] = (int16_t)std::lround(x * fade * 32767.f);
                 }
+                fade_done = fading && spotify_level.position == SpotifyResumeLevel::ramp_frames;
             }
             if (FAILED(cap->ReleaseBuffer(frames))) { failed(); close(); break; }
             if (frames) {
                 const auto stamp = GetTickCount64();
                 LARGE_INTEGER qpc{};
                 QueryPerformanceCounter(&qpc);
-                if (cap_rate.add(frames, (double)qpc.QuadPart / (double)qpf.QuadPart) && g_log)
-                    g_log("%s: %s's sound arrives at %u Hz, not the 48 kHz asked for; it's played at its own rate now "
-                          "(it played too fast and cut out before)", target_tag(target), target_name(target), cap_rate.rate);
+                const auto elapsed = last_delivery ? stamp-last_delivery : 0;
+                last_delivery=stamp;
+                max_gap=(std::max)(max_gap, elapsed);
+                if (elapsed>40) ++behind;
+                if (flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) ++discontinuities;
+                if (flags & AUDCLNT_BUFFERFLAGS_TIMESTAMP_ERROR) ++timestamp_errors;
+                const unsigned prior=cap_rate.rate;
+                // We time packets with local QPC, independent of the device timestamp.
+                if ((flags & AUDCLNT_BUFFERFLAGS_DATA_DISCONTINUITY) ||
+                    elapsed>100) {
+                    cap_rate.gap();
+                } else if (cap_rate.add(frames, (double)qpc.QuadPart / (double)qpf.QuadPart) && g_log) {
+                    g_log("vice-air R5.4: %s rate estimate %u -> %u Hz (measured %u)",
+                          target_name(target), prior, cap_rate.rate, cap_rate.measured);
+                }
+                if (target==1 && stamp>=scan_next && g_log) {
+                    g_log("vice-air R5.4: capture %s %u Hz, measured %u, longest packet gap %llu ms, gaps over 40 ms %u, mixer scan %llu ms, discontinuities %u, timestamp errors %u, background mixer %d, stale %u",
+                          target_name(target),cap_rate.rate,cap_rate.measured,max_gap,behind,max_scan,
+                          discontinuities,timestamp_errors,int(async_web),stale_scans);
+                    stale_scans=0;
+                    scan_next=stamp+15000;
+                    discontinuities=timestamp_errors=behind=0;
+                    max_scan=max_gap=0;
+                }
                 {
                     std::lock_guard<std::mutex> lock(g_route_mu);
                     if (!g_on.load() || epoch != g_epoch) break;
                     game_feed_push(pcm.data(), frames, cap_rate.rate, g_gain.load(), g_cap_feed.load());
                     if (target == 1 && signal) g_signal_ms = stamp;
                 }
+                // One diagnostic per completed fade, outside the ring writer
+                // and the capture packet. These are gain factors, not dB SPL.
+                if (fade_done && g_log)
+                    g_log("vice-air: player lead-in gain %.2fx -> %.2fx after 200 ms",
+                          spotify_level.inherited, spotify_level.gain);
                 if (target == 1 && signal && stamp >= next_signal_log && g_log) {
                     g_log("spotify: native PCM signal -> game feed (%u Hz stereo)", cap_rate.rate);
                     next_signal_log = stamp + 30000;
                 }
             }
         }
-        if (client && pkt == 0) {
+        if (client && pkt == 0 && GetTickCount64() >= process_check) {
+            process_check=GetTickCount64()+500;
             // Spotify closed? Its process is gone: start over.
             DWORD code = 0;
             if (HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid)) {
@@ -542,6 +690,7 @@ void run()
         }
     }
     close();
+    web_probe.stop();
     CoUninitialize();
 }
 
@@ -561,7 +710,15 @@ void spotcap_stop()
     spotcap_set(false, 0.f);
 }
 
-void spotcap_set_feed(int feed) { g_cap_feed = feed; }
+void spotcap_set_feed(int feed)
+{
+    std::lock_guard<std::mutex> lock(g_route_mu);
+    if (g_cap_feed.exchange(feed) != feed) {
+        // Do not send a late packet or a healthy-signal timestamp to the new station.
+        ++g_epoch;
+        g_signal_ms = 0;
+    }
+}
 
 void spotcap_set(bool on, float gain, int target)
 {

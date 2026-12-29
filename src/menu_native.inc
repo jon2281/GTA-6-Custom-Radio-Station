@@ -272,8 +272,10 @@ void NativePane::refresh(){
             auto p=placement(*f);
             auto section=p?std::string(p->heading):short_tab(f->group);
             if(f->key=="volume" || f->key=="game_radio_volume")section="Volume";
-            if(spotify_vehicle_option(*f) || parking_option(*f))section="Spotify in cars";
-            if(spotify_fade_level(*f) || spotify_timing(*f))section="Spotify fades";
+            if(spotify_vehicle_option(*f) || parking_option(*f))section="Car playback";
+            if(spotify_fade_level(*f) || spotify_timing(*f))section="Speech fades";
+            if(f->key=="dj_youtube_web")section="Player controls";
+            else if(f->key.starts_with("dj_"))section="DJ & news";
             if(f->key=="button_names")section=short_tab(groups[appearance_tab]);
             auto label=p?std::string(p->label):f->label;
             if(f->key=="volume")label="Custom Radio";
@@ -295,6 +297,10 @@ void NativePane::refresh(){
             };
             const bool original_text=(key=="station_name" || key=="song_lines") && value("custom_text")=="0";
             if(enabled && !original_text)paragraph(f->note);
+            if(key=="pad_wheel_next_track" || key=="pad_wheel_prev_track"){
+                const auto quick=menu.song_shortcut(key=="pad_wheel_next_track");
+                if(!quick.empty())paragraph("On Custom, hold D-pad Left and "+quick+" or tap "+button(key.c_str())+".");
+            }
             if(key=="wheel_volume"){
                 paragraph("Volume up: "+button("pad_wheel_vol_up")+
                     "\nVolume down: "+button("pad_wheel_vol_down")+
@@ -331,22 +337,22 @@ void NativePane::refresh(){
                 else if(key=="game_sound")
                     paragraph("Available in radio wheel mode.");
                 else if(key.starts_with("spotify_") && value("spotify")!="1")
-                    paragraph("Turn on Spotify in Sources.");
+                    paragraph("Turn on Spotify / YouTube Music in Sources.");
                 else if(parking_option(*f) || spotify_fade_level(*f) || spotify_timing(*f) || spotify_vehicle_option(*f)){
                     if(menu.audio_path()==AudioPath::starting)
                         paragraph("Game audio is starting. Reopen Settings in a moment.");
                     else if(parking_option(*f) && value("play_outside_car")!="1")
                         paragraph("Turn on outside playback first.");
                     else if(value("spotify")!="1")
-                        paragraph("Turn on Spotify in Sources.");
+                        paragraph("Turn on Spotify / YouTube Music in Sources.");
                     else if(upper(value("mode"))!="WHEEL")
                         paragraph("Available in radio wheel mode.");
                     else if(menu.audio_path()==AudioPath::game && upper(value("spotify_player"))=="BROWSER")
                         paragraph("Set Player to Automatic or Desktop app.");
                     else if(key=="spotify_parked_seconds")
-                        paragraph("Turn off Follow car radio power and enable outside playback and Keep Spotify near parked car.");
+                        paragraph("Turn off Follow car radio power and enable outside playback and Keep music near parked car.");
                     else if(key=="spotify_double_tap")
-                        paragraph("Turn on \"Keep Spotify near parked car\" first.");
+                        paragraph("Turn on \"Keep music near parked car\" first.");
                     else if(key=="spotify_door_muffle")
                         paragraph("Turn on outside playback first.");
                 }
@@ -403,7 +409,8 @@ void NativePane::refresh(){
                     minimum=int(std::round(f->low*scale));
                     max=int(std::round(f->high*scale))-minimum;
                     now=std::clamp(int(std::round(x*scale))-minimum,0,max);
-                    if(f->key=="spotify_parked_seconds")label+=" (seconds)";
+                    if(f->key=="spotify_parked_seconds" || f->key=="dj_spacing_seconds")label+=" (seconds)";
+                    else if(f->key=="dj_local_minutes" || f->key=="dj_news_minutes")label+=" (minutes)";
                     else if(f->key=="outside_range")label+=" (m)";
                     else if(spotify_timing(*f))label+=" (ms)";
                     else if(!p && !unit(*f).empty())label+=" ("+unit(*f)+")";
@@ -425,6 +432,9 @@ void NativePane::refresh(){
                     stride=50;
                     if(enabled)paragraph("Current: "+display+" of "+std::to_string(cache)+" MiB cache"
                         "\nSelect to enter an exact size.");
+                }else if(f->key=="dj_spacing_seconds" || f->key=="dj_local_minutes" || f->key=="dj_news_minutes"){
+                    stride=int(step(*f));
+                    if(enabled)paragraph("Current setting is "+display+". Select to enter an exact value.");
                 }else if(f->key=="spotify_parked_seconds"){
                     stride=60;
                     if(enabled)paragraph("Current setting is "+display+". Select to enter exact seconds from 0 to 3600.");
@@ -456,6 +466,10 @@ void NativePane::refresh(){
             if(numeric(*f) && f->key!="outside_volume")rows.back().flags|=NativeRow::exact;
             rows.back().minimum=minimum;
             rows.back().step=stride;
+            if(f->key=="dj_youtube_web")
+                for(const auto &a:playback_actions)
+                    add(t,"Player controls",a.id,a.label,menu.transport_help(a.command),
+                        NativeRow::action,0,1,menu.loaded && bool(menu.act.transport));
         }
         // Restore All belongs to the category, even when a library link is focused.
         if(modified)for(auto i=begin;i<rows.size();++i)rows[i].flags|=NativeRow::reset_all;
@@ -1113,6 +1127,8 @@ bool NativePane::apply(unsigned ix,int value,uint32_t token){
         back(); // Retire the confirmation token before dispatching the request.
         feedback=focus_id;
         if(id=="exit.confirm")menu.message=confirmed_game_exit(menu.act);
+    }else if(auto a=playback_action(id); a && page==Page::root && menu.act.transport){
+        menu.message=menu.act.transport(a->command);
     }else if(id=="game.exit")return open_exit_confirmation();
     else if(page==Page::value)draft_event(id,value);
     else if(page!=Page::root)library_event(id,value);

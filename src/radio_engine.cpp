@@ -22,7 +22,12 @@
 #include <windows.h>
 #include <mmsystem.h>
 #include "spotify_route.hpp"
+#include "youtube_car.hpp"
+#include "radio_web.hpp"
 #include "spotify_parked_output.hpp"
+#include "ExteriorAudio.hpp"
+#include "ResumeSpeaker.hpp"
+#include "IgnitionLevel.hpp"
 #include "parked_volume.hpp"
 #include <winhttp.h>
 #include <objbase.h>
@@ -795,6 +800,7 @@ void RadioEngine::start(LogFn log, std::vector<Station> stations, std::vector<st
 {
     log_ = log;
     stations_ = std::move(stations);
+    for (auto& s : stations_) s.youtube_car = s.youtube && !s.media && youtube_car_link(s.url);
     if ((int)stations_.size() > kMaxStations) stations_.resize(kMaxStations);
     stations_.reserve(kMaxStations);
     for (auto& hidden : off_) hidden = false;
@@ -851,6 +857,7 @@ int RadioEngine::add_station(Station s)
         std::lock_guard<std::mutex> yl(yt_mu_);
         yt_[n].reset();
     }
+    s.youtube_car = s.youtube && !s.media && youtube_car_link(s.url);
     stations_.push_back(std::move(s));   // within the reserved room: nothing moves
     nst_.store(n + 1, std::memory_order_release);
     return n;
@@ -1000,6 +1007,7 @@ void RadioEngine::change_volume(int d) { volume_ = std::clamp(volume_.load() + d
 
 std::wstring RadioEngine::station_name(int i) const
 {
+    if(!feed_ && media_target(i)==1)return radio_web::enabled()?L"YouTube Music":L"Spotify";
     return (i >= 0 && i < count()) ? stations_[i].name : L"";
 }
 
@@ -1148,12 +1156,14 @@ void RadioEngine::worker()
     SpotifyParkedOutput parked_out;
     SpotifyHandoff handoff;
     SpotifyCabinStart ignition;
+    IgnitionLevel startup;
     SpotifySpeakerLevel speaker_level;
     bool cabin_playing = false;
     bool parked_reading = false;
     unsigned long long prepare_after = 0;
     unsigned parked_depth = 0;
     const auto stop_parked = [&](bool resume) {
+        if (!resume) startup.clear();
         if (!parked_reading) {
             if (parked_out.prepared()) parked_out.close();
             return;
@@ -1167,18 +1177,29 @@ void RadioEngine::worker()
         const bool drain_first = resume && !cabin_playing && parked_depth <= 800;
         const bool was_cabin = cabin_playing;
         const auto drains = parked_out.queue_drains();
+        const auto gap=parked_out.worst_gap_ms(), shorts=parked_out.short_reads();
         cabin_playing = false;
         if (drain_first) {
             parked_out.close(true);
             if (parked_depth < 780) Sleep(10);
         }
-        game_feed_end_parked(resume);
+        // Set the reader level before the first block is available. Only
+        // the first seated YouTube Music start can arm this fade.
+        const bool fade_in = resume && was_cabin && startup.waiting();
+        if (fade_in) game_feed_set_spotify_gain(0.f, feed_);
+        game_feed_end_parked(resume, feed_);
         if (!drain_first) parked_out.close(resume);
+        if (fade_in) {
+            startup.handoff(GetTickCount64());
+            if (log_) log_("vice-air: ignition handed to game radio, fade %u ms", IgnitionLevel::fade_ms);
+        }
         reported_reader = false;
         if (log_) log_(resume ? (was_cabin ? "spotify: ignition handoff to Custom on same capture"
                                            : "spotify: buffered handoff back to Custom")
                               : "spotify: buffered audio stopped");
         if (log_ && drains) log_("spotify: parked output queue emptied before refill %u time(s)", drains);
+        if(log_)log_("vice-air: local speaker %s, max refill gap %u ms, short reads %u, queue drains %u",
+                     was_cabin?"ignition":"parked",gap,shorts,drains);
     };
     // Drop queued live samples before a direct handoff. spotcap_set(false)
     // also fences in-flight Windows capture packets from the old route.
@@ -1191,13 +1212,30 @@ void RadioEngine::worker()
         }
         // Only base and per-car volume go into the ring. The envelope is
         // applied at read time so speech need not wait for the 800 ms lead.
-        game_feed_set_spotify_gain(app == 1 ? envelope : 1.f);
+        game_feed_set_spotify_gain(app == 1 ? envelope : 1.f, feed_);
         if (app) {
             spotcap_set_feed(feed_);   // the recording goes into this engine's station (#128)
             spotcap_set(true, base, app);
         }
         game_feed_set_live(app && !spotcap_failed(app), feed_);
     };
+    // A YouTube playlist is already decoded by this worker. No Windows
+    // session, extra capture or network reader is created. Only take the
+    // parked speaker when the native car radio can no longer play it.
+    SpotifyParkedOutput playlist_out;
+    SpotifySpeakerLevel playlist_level;
+    int playlist_generation = -1;
+    unsigned long long playlist_retry = 0;
+    const auto release_playlist = [&](bool resume, bool drain) {
+        if (playlist_out.active()) {
+            playlist_out.close(drain);
+            game_feed_end_parked(resume, feed_);
+            if(log_)log_("vice-air: local playlist speaker, max refill gap %u ms, short reads %u, queue drains %u",
+                         playlist_out.worst_gap_ms(),playlist_out.short_reads(),playlist_out.queue_drains());
+        }
+        playlist_level = {};
+    };
+    std::uint64_t web_check=0;
     Leveler lev;
     LevelConfig track_level;
     bool lev_known = true;                // the playing song's gain is known (or it isn't leveled)
@@ -1209,6 +1247,15 @@ void RadioEngine::worker()
         const int gen = station_gen_.load();
         const int st = station_.load();
         const bool spot = is_spotify(st);
+        const bool youtube_car = youtube_car_mode_.load() && youtube_car_source(st);
+        const bool playlist_feed = youtube_car && game_feed_.load();
+        if (playlist_generation >= 0 && (!playlist_feed || playlist_generation != gen)) {
+            release_playlist(false, false);
+            game_feed_set_playlist_car(false, feed_);
+            game_feed_flush(feed_);
+            playlist_generation = -1;
+            playlist_retry = 0;
+        }
         // Do not subtract a newer heartbeat from an older clock sample.
         const auto tick = hb_ms_.load();
         const auto sampled = GetTickCount64();
@@ -1229,8 +1276,36 @@ void RadioEngine::worker()
         const bool play = requested && playing_ && age_ms <= kAppHitchMs;
         // The streaming apps are shared: one engine steers them (see engine_set_media_owner, PR #128).
         const bool media_owner = g_media_owner.load() == feed_;
-        if (spot && !media_owner) { Sleep(50); continue; }   // another station's engine has the apps now
+        if (spot && !media_owner) {
+            // Release only this feed's local output. The new owner controls
+            // the shared player and its capture settings.
+            if(parked_reading || parked_out.prepared())stop_parked(false);
+            handoff={};ignition={};startup.clear();native_lease=false;
+            Sleep(50);continue;
+        }
         if (media_owner) {
+        const bool web=radio_web::prefer.load();
+        if(web!=radio_web::enabled() || (web && sampled>=web_check)){
+            web_check=sampled+1500;
+            const auto next=radio_web::resolve(web);
+            if(!radio_web::same_binding(next,radio_web::bound.load())){
+                if(media==1 || spot_media==1){
+                    spotify_set_playback(false,0.f);
+                    spotify_set_active(0);
+                    stop_parked(false);
+                    route_capture(0,0.f,1.f);
+                    game_feed_flush(feed_);
+                    spot_media=0; spot_song=0; native_lease=false;
+                    capture_watch={}; handoff={}; ignition={}; spotify_fallback_=false;
+                    publish_title("","","");
+                    Sleep(160);
+                    if(g_media_owner.load()!=feed_) continue;
+                }
+                radio_web::bound.store(next);
+                if(log_)log_("radio-web: switched to %s", !web ? "Spotify" :
+                    next.created ? "YouTube Music" : "waiting for YouTube Music - Radio");
+            }
+        }
             if (!play || media != spot_media || st != order_station) {
                 stop_parked(false);
                 handoff = {};
@@ -1277,8 +1352,17 @@ void RadioEngine::worker()
             const auto signal_at = healthy ? spotcap_signal_ms() : 0;
             const auto step_at = GetTickCount64();
             const bool seated = spotify_seated_.load();
+            const auto car=fm::resume::context.load();
+            const bool carBridge=fm::resume::protectedRoute(car,feed_,radio_web::enabled(),game_feed_.load(),bridge);
+            const bool outsideStart=carBridge && car==fm::resume::Car::outside && !seated;
+            // Never carry an ignition adjustment into an exit, another
+            // player, a manual direct route or a parked speaker takeover.
+            if (!seated || !game_source || follow || media!=1 || !radio_web::enabled() ||
+                (bridge && !startup.waiting())) startup.clear();
             if (play && media == 1) {
-                ignition.update(step_at, bridge, seated, game_source && !capture_watch.failed() &&
+                // An automatic pause flushes the old ring. Re-prime from
+                // fresh packets when returning on foot to this specific car.
+                ignition.update(step_at, bridge, fm::resume::mayPrime(seated,car,carBridge), game_source && !capture_watch.failed() &&
                     (!matched || sp.desktop_app) && !(capture_target == 1 && spotcap_failed(1)));
             }
             // Reserve headers during native playback. Preparing the device
@@ -1294,17 +1378,24 @@ void RadioEngine::worker()
             if (ignition.pending && healthy && parked_out.prepared() && signal_at &&
                 step_at >= signal_at && step_at-signal_at<=500) {
                 unsigned depth=0;
-                if (game_feed_start_cabin(&depth) || (game_audio_custom_heard(100, feed_) &&
-                    game_feed_begin_parked(&depth))) {
+                if (game_feed_start_cabin(&depth, feed_) || (game_audio_custom_heard(100, feed_) &&
+                    game_feed_begin_parked(&depth, nullptr, feed_))) {
                     ignition.finish();
-                    if (parked_out.open()) {
-                        parked_reading=cabin_playing=true;
+                    if (parked_out.open(outsideStart ? SpotifyParkedOutput::Start::from_car :
+                                        SpotifyParkedOutput::Start::fresh)) {
+                        parked_reading=true;
+                        cabin_playing=!outsideStart;
+                        startup.begin(cabin_playing && seated && carBridge &&
+                                      car==fm::resume::Car::transition,step_at);
+                        if (log_ && startup.waiting())
+                            log_("vice-air: priming ignition silently, quiet fallback after %u ms", IgnitionLevel::wait_ms);
                         parked_depth=depth;
                         reported_reader=false;
                         speaker_level={};
-                        if(log_) log_("spotify: waiting for ignition on buffered speaker (%u ms)", depth);
+                        if(log_ && !outsideStart)log_("spotify: waiting for ignition on buffered speaker (%u ms)", depth);
+                        if(log_ && outsideStart)log_("vice-air: parked speaker resumed with fresh capture (%u ms)",depth);
                     } else {
-                        game_feed_end_parked(false);
+                        game_feed_end_parked(false, feed_);
                         handoff.attempted=true;
                     }
                 }
@@ -1317,22 +1408,26 @@ void RadioEngine::worker()
             } else if (move == SpotifyHandoff::start) {
                 unsigned depth = 0;
                 if (parked_out.open(SpotifyParkedOutput::Start::from_car) &&
-                    game_feed_begin_parked(&depth, &cursor_age)) {
+                    game_feed_begin_parked(&depth, &cursor_age, feed_)) {
                     parked_reading = true;
                     cabin_playing = false;
+                    startup.clear();
                     parked_depth = depth;
                     speaker_level = {};
                     reported_reader = false;
                 } else {
                     parked_out.close();
-                    if (log_) log_("spotify: no parked device or recent playback cursor, using Direct");
+                    if (log_) log_(carBridge ? "vice-air: no parked cursor, keeping direct output quiet" :
+                        "spotify: no parked device or recent playback cursor, using Direct");
                 }
             }
             if (parked_reading) {
                 if (!seated) cabin_playing=false;
                 const float local = cabin_playing ? spotify_cabin_.load() : spotify_outside_.load();
-                const auto level = speaker_level.follow(local,step_at);
-                if (!parked_out.pump(level)) {
+                const auto smoothed = speaker_level.follow(local,step_at);
+                const auto level = cabin_playing ? startup.speaker(smoothed,step_at) : smoothed;
+                const auto placement=cabin_playing ? SpatialParams{} : fm::exterior::bounded(spatial());
+                if (!parked_out.pump(level, feed_,placement)) {
                     stop_parked(false);
                     handoff.attempted=true;
                     if (log_) log_("spotify: local device or feed stalled, releasing buffered stream");
@@ -1358,7 +1453,7 @@ void RadioEngine::worker()
                 capture_watch.update(stamp, sp.desktop_app, sp.playing,
                                      started && spotcap_failed(1), signal, read || parked_out.active());
                 if (capture_watch.failed()) {
-                    if (log_) log_(follow ? "spotify: waiting for powered Custom audio (%s)"
+                    if (log_) log_((follow || carBridge) ? "spotify: waiting for powered Custom audio (%s)"
                                           : "spotify: switching to direct playback (%s)", capture_watch.why());
                 } else if (!parked_out.active() && read && signal && stamp >= signal && stamp - signal < 500 && !reported_reader) {
                     if (stamp >= next_feed_note && log_) {
@@ -1371,7 +1466,7 @@ void RadioEngine::worker()
             spotify_fallback_ = capture_watch.failed();
             const bool feed = native && matched && sp.desktop_app && !capture_watch.failed();
             if (!feed || media!=1) stop_parked(false);
-            route_capture(feed ? media : 0, base, envelope);
+            route_capture(feed ? media : 0, base, startup.powered(envelope,GetTickCount64()));
             // Wait for session identification at the quiet capture level. A failed
             // capture goes direct only after the old feed has been closed and flushed.
             const bool quiet = (probe && !capture_watch.failed()) ||
@@ -1380,16 +1475,24 @@ void RadioEngine::worker()
             // quiet across that gap, but never acquire a lease while idle.
             native_lease = retain_native_volume(native_lease, play, feed && media == 1,
                 requested && media == 1 && spotify_native_selected_.load() &&
-                game_feed_.load() && !spotify_direct_.load() && matched && sp.desktop_app);
+                game_feed_.load() && (!spotify_direct_.load() || carBridge) && matched && sp.desktop_app);
             // In Follow mode a missing Custom decoder must not unmute the
             // Windows player. Wait for the next real game activation.
             // The controller discovers a desktop session only for an active
             // playback request. Keep that probe at the quiet capture level.
             const bool can_probe = game_source && (!matched || sp.desktop_app);
-            const bool audible = SpotifyPower::allow_play(follow, play, can_probe, capture_watch.failed());
-            spotify_set_playback(audible, quiet || native_lease || (follow && audible)
+            // The user's intentional portable/direct path is unchanged. If a
+            // powered-down car cannot claim a buffer, never substitute the
+            // unfiltered desktop player. Wait for a real native handoff.
+            const bool missing=carBridge && play && !parked_reading && !ignition.pending;
+            static thread_local bool wasMissing=false;
+            if(missing && !wasMissing && log_)log_("vice-air: parked speaker unavailable, direct audio suppressed");
+            wasMissing=missing;
+            const bool audible = !missing && SpotifyPower::allow_play(follow, play, can_probe, capture_watch.failed());
+            spotify_set_playback(audible, quiet || native_lease || (follow && audible) ||
+                fm::resume::holdDirect(carBridge,play,native_lease)
                 ? kSpotifyQuietVolume : (follow ? 0.f : base * envelope));
-            const char* app = media == 2 ? "Apple Music" : media == 3 ? "TIDAL" : media == 4 ? "Media app" : "Spotify";
+            const char* app = media == 2 ? "Apple Music" : media == 3 ? "TIDAL" : media == 4 ? "Media app" : radio_web::enabled() ? "YouTube Music" : "Spotify";
             if (sp.target != media) {
                 // The controller hasn't switched over yet: don't show the last app's song.
                 np_len_ = 0; np_pos_ = 0; seek_ms_ = 0;
@@ -1419,6 +1522,43 @@ void RadioEngine::worker()
             continue;
         }
 
+        if (playlist_feed) {
+            const bool running = playing_ && age_ms <= 300;
+            const bool bridge = running && spotify_direct_.load() && !spotify_follow_power_.load();
+            game_feed_set_spotify_gain(std::clamp(gain_.load() * spotify_dialogue_gain_.load(), 0.f, 1.f), feed_);
+            if (playlist_generation < 0) {
+                // Never play the previous source's buffered tail while
+                // waiting for the first decoded YouTube block.
+                game_feed_flush(feed_);
+                game_feed_set_playlist_car(true, feed_);
+                playlist_generation = gen;
+            }
+            if (!bridge) {
+                release_playlist(true, running);
+            } else if (sampled >= playlist_retry) {
+                if (!playlist_out.active()) {
+                    unsigned depth = 0;
+                    if (game_feed_begin_parked(&depth, nullptr, feed_)) {
+                        if (!playlist_out.open(SpotifyParkedOutput::Start::from_car)) {
+                            game_feed_end_parked(true, feed_);
+                            playlist_retry = sampled + 5000;
+                            if (log_) log_("youtube: parked output unavailable, retrying in 5 seconds");
+                        } else if (log_) log_("youtube: parked speaker owns %u ms of buffered playlist audio", depth);
+                    }
+                }
+                if (playlist_out.active()) {
+                    const float target = spotify_seated_.load() ? spotify_cabin_.load() : spotify_outside_.load();
+                    const auto placement=spotify_seated_.load() ? SpatialParams{} : fm::exterior::bounded(spatial());
+                    if (!playlist_out.pump(playlist_level.follow(target, sampled), feed_,placement)) {
+                        // A seek invalidates the previous cursor. A failed
+                        // endpoint also closes itself, so release explicitly.
+                        game_feed_end_parked(true, feed_);
+                        playlist_level = {};
+                        playlist_retry = sampled + 250;
+                    }
+                }
+            }
+        }
         if (!playing_ || age_ms > 300) {
             if (was_playing) { out.pause(); paused_since = std::chrono::steady_clock::now(); was_playing = false; }
             // Live streams can't really pause: drop the connection after 3 s and reconnect on resume.
@@ -1834,12 +1974,14 @@ void RadioEngine::worker()
             publish_title(src->title, src->song, src->artist, src->file);
         }
         if (got > 0) {
+            const int effective = CarLevels::effective(volume(), youtube_car ? spotify_car_offset_.load() : 0);
             if (through_game) {
-                const float v = volume_gain(volume());
+                const float v = volume_gain(effective);
                 game_feed_push(buf, got, src->rate, v, feed_);
                 if (pace_clock) pace_ms += got * 1000.0 / src->rate;
             } else {
-                out.submit(got, volume(), gain_.load(), spatial());
+                const float envelope = youtube_car ? spotify_dialogue_gain_.load() : 1.f;
+                out.submit(got, effective, gain_.load() * envelope, spatial());
             }
             played += got;
             np_pos_ = played;
@@ -1879,6 +2021,8 @@ void RadioEngine::worker()
             src.reset();
         }
     }
+    release_playlist(false, false);
+    if (playlist_generation >= 0) game_feed_set_playlist_car(false, feed_);
     stop_parked(false);
     if (capture_target) route_capture(0, 0.0f, 1.f);
     spotify_fallback_ = false;

@@ -351,7 +351,7 @@ const std::vector<ControlsPreset> &controls_presets() {
         const std::vector<std::pair<std::string, std::string>> pad = {
             {"pad_wheel_next_track", "START"}, {"pad_wheel_prev_track", "BACK"}, {"pad_wheel_vol_up", "Y"},
             {"pad_wheel_vol_down", "B"}, {"pad_wheel_hold_next_source", "START"},
-            {"pad_wheel_hold_prev_source", "BACK"}, {"pad_wheel_pause", "RS"}, {"pad_wheel_hold_repeat", "X"}};
+            {"pad_wheel_hold_prev_source", "BACK"}, {"pad_wheel_pause", "RS"}, {"pad_wheel_hold_repeat", ""}};
         const std::vector<std::pair<std::string, std::string>> keys = {
             // Fits a 60% keyboard (no Pause, Home, End, Page or arrow keys) and stays clear of the
             // Vodka runner's keys. Songs on = / - and sources on . / , as GTA V's song and station keys.
@@ -370,7 +370,7 @@ const std::vector<ControlsPreset> &controls_presets() {
              {{"pad_wheel_next_track", "OPTIONS"}, {"pad_wheel_prev_track", "CREATE"}, {"pad_wheel_vol_up", "TRIANGLE"},
               {"pad_wheel_vol_down", "CIRCLE"}, {"pad_wheel_hold_next_source", "OPTIONS"},
               {"pad_wheel_hold_prev_source", "CREATE"}, {"pad_wheel_pause", "R3"},
-              {"pad_wheel_hold_repeat", "SQUARE"}}},
+              {"pad_wheel_hold_repeat", ""}}},
             {"keyboard", keys},
         };
         std::vector<ControlsPreset> out;

@@ -27,6 +27,7 @@
 
 #include "real_station.hpp"
 #include "game_audio.hpp"
+#include "live_reserve.hpp"
 #include "wheel_inject.hpp"
 #include "wheel_probe.hpp"
 
@@ -735,19 +736,33 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
     uint64_t c = t->cursor.load();
     t->last_pump = GetTickCount();
     const bool low = fill < int32_t(cap / 3);
-    const long long ready = game_feed_reader_ahead(c, feed);
-    if (t->filling.load()) {
-        if (ready < kCushion) { g_fill_pumps.fetch_add(1); return 0; }   // building the cushion first
-        t->filling = false;
-    } else if (low && ready <= kFloor) {
-        t->filling = true;   // ran out: one short quiet moment to build the cushion again, instead of many tiny gaps
-        g_refills.fetch_add(1);
-        return 0;
+    FeedStatus status;
+    const long long ready = game_feed_reader_ahead(c, feed, &status);
+    size_t allow = 0;
+    if (status.live) {
+        const auto plan = live_read(t->filling.load(), status.returning, status.parked,
+                                    low, ready, fill > 0 ? fill/4 : 0, frames);
+        t->filling = plan.priming;
+        if (plan.depleted) g_refills.fetch_add(1);
+        if (plan.priming) {
+            if (!status.parked) g_fill_pumps.fetch_add(1);
+            return 0;
+        }
+        allow = plan.frames;
+    } else {
+        if (t->filling.load()) {
+            if (ready < kCushion) { g_fill_pumps.fetch_add(1); return 0; }
+            t->filling = false;
+        } else if (low && ready <= kFloor) {
+            t->filling = true;
+            g_refills.fetch_add(1);
+            return 0;
+        }
+        const long long ahead = ready - (low ? kFloor : kCushion);
+        allow = ahead > 0 ? size_t(ahead) : 0;
+        if (allow > frames) allow = frames;
     }
     if (low) g_pump_low.fetch_add(1);
-    const long long ahead = ready - (low ? kFloor : kCushion);
-    size_t allow = ahead > 0 ? size_t(ahead) : 0;
-    if (allow > frames) allow = frames;
     const size_t got = allow ? game_feed_peek(&c, buf, allow, feed) : 0;
     t->cursor = c + got;
     if (got < frames) g_pump_short.fetch_add(1);

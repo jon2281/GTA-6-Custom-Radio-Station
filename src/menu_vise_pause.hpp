@@ -53,6 +53,7 @@ class PausePage {
     bool (*route)(void*){};
     bool owns=false;
     bool pending=false;
+    bool direct=false;
 
     bool matches(vise_handle_t h) const {
         return row.id && row.id==h.id && row.generation==h.generation;
@@ -98,8 +99,9 @@ public:
     }
     // VISE 0.5.0 can crash while loading the initial UI if a pause entry
     // already exists. Prepare during plugin init; register once on a script tick.
-    bool defer(void (*open)(),bool (*input)(void*)) {
+    bool defer(void (*open)(),bool (*input)(void*),bool top_level=false) {
         if(pending || row.id || !ops.add || !open || !input)return false;
+        direct=top_level;
         request=open;
         route=input;
         pending=true;
@@ -113,7 +115,8 @@ public:
         static constexpr char exit_label[]="Exit Game";
         const vise_str_view_t text = exit_row ? vise_str_view_t{exit_label,sizeof(exit_label)-1}
                                               : vise_str_view_t{label,sizeof(label)-1};
-        const Entry entry{sizeof(Entry),0,text,select,command,this};
+        // VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL. The legacy SDK has no named flag.
+        const Entry entry{sizeof(Entry),direct ? 1u : 0u,text,select,command,this};
         vise_handle_t handle{};
         if(ops.add(ctx,&entry,&handle)!=VISE_OK || !handle.id)return Result::failed;
         row=handle;

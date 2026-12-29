@@ -192,6 +192,8 @@ static int check_native_radio(bool stations_only=false){
     int saves=0,folders=0,adds=0,retries=0,moves=0,removes=0;
     std::map<std::string,std::string> data{{"volume","78"},{"station_name","Existing"},{"shuffle","0"}};
     Actions a;
+    unsigned transport=0;
+    a.transport=[&](TransportCommand c){transport|=c;return std::string{"Queued"};};
     a.load=[&](auto& out){out=data;return true;};
     a.save=[&](const Field& f,const std::string& old,const std::string& v)->std::string{
         if(!valid(f,v) || f.tier==Tier::ini)return "Invalid";
@@ -298,7 +300,33 @@ static int check_native_radio(bool stations_only=false){
         REQUIRE(help.find("Saves automatically.")==std::string::npos);
     }
     REQUIRE(!field("pad_scrub_hold") && ix("pad_scrub_hold")==n.items().size());
-    REQUIRE(expected==102 && hidden==30);
+    REQUIRE(expected==111 && hidden==30);
+    for (auto id:{"dj_enabled","dj_voice","dj_voice_percent","dj_spacing_seconds","dj_local_updates",
+                  "dj_local_minutes","dj_news_minutes","dj_youtube_web"}){
+        const auto r=row(id);
+        const auto section=std::string(id)=="dj_youtube_web" ? "PLAYER CONTROLS" : "DJ & NEWS";
+        REQUIRE(r.tab=="PLAYBACK" && r.section==section && r.enabled);
+        REQUIRE(r.current+r.minimum==std::stoi(field(id)->def));
+        REQUIRE(!field(id)->restart);
+    }
+    REQUIRE(row("dj_voice").kind==NativeRow::choice && row("dj_voice").maximum==2);
+    REQUIRE(row("dj_voice").label=="DJ voice: Studio male");
+    REQUIRE(row("dj_voice").help.find("Fennec pack")!=std::string::npos);
+    REQUIRE(row("dj_spacing_seconds").step==10 && row("dj_spacing_seconds").minimum==10 && row("dj_spacing_seconds").maximum==590);
+    REQUIRE(row("dj_voice_percent").maximum==100 && row("dj_voice_percent").label=="DJ volume (%)");
+    REQUIRE(row("dj_news_minutes").help.find("Off")!=std::string::npos && row("dj_news_minutes").maximum==120);
+    REQUIRE(row("dj_local_minutes").minimum==1 && row("dj_local_minutes").maximum==29);
+    REQUIRE(row("dj_youtube_web").kind==NativeRow::choice && row("dj_youtube_web").label=="Music player: Spotify");
+    for(auto id:{"player.pause","player.next","player.prev","player.next_source","player.prev_source"}){
+        const auto r=row(id);
+        REQUIRE(r.tab=="PLAYBACK" && r.section=="PLAYER CONTROLS" && r.kind==NativeRow::action && r.enabled);
+        REQUIRE(r.help.find("Keyboard:")!=std::string::npos && r.help.find("click")!=std::string::npos);
+        REQUIRE(change(id));
+    }
+    REQUIRE(row("player.next").help.find("Controller:")!=std::string::npos);
+    REQUIRE(row("player.repeat").enabled && row("player.repeat").section=="PLAYER CONTROLS");
+    REQUIRE(change("player.repeat"));
+    REQUIRE(transport==(MenuPlayPause|MenuNextTrack|MenuPrevTrack|MenuNextSource|MenuPrevSource|MenuRepeat) && !saves);
     REQUIRE(row("game_sound").tab=="PLAYBACK" && row("game_sound").kind==NativeRow::toggle);
     REQUIRE(row("game_sound").enabled && row("game_sound").current==1);
     REQUIRE(row("game_sound").help.find("Restart the game")!=std::string::npos);
@@ -312,7 +340,7 @@ static int check_native_radio(bool stations_only=false){
     for(auto id:{"spotify_call_volume","spotify_cutscene_volume","spotify_fade_ms","spotify_hold_ms","spotify_recovery_ms",
                  "spotify_car_memory","spotify_follow_game_radio","spotify_double_tap","spotify_door_muffle"}){
         const auto r=row(id);
-        REQUIRE(r.tab=="PLAYBACK" && r.enabled && r.section.starts_with("SPOTIFY"));
+        REQUIRE(r.tab=="PLAYBACK" && r.enabled && (r.section=="CAR PLAYBACK" || r.section=="SPEECH FADES"));
         REQUIRE(r.current+r.minimum==std::stoi(field(id)->def));
     }
     REQUIRE(row("spotify_fade_ms").step==10 && row("spotify_recovery_ms").step==50);
@@ -460,8 +488,8 @@ static int check_native_radio(bool stations_only=false){
     }
     REQUIRE(controls==std::vector<std::string>({"PRESET","CONTROLLER - RADIO WHEEL","KEYBOARD SHORTCUTS"}));
     REQUIRE(advanced==std::vector<std::string>({"GROUPS","AUDIO","PLAYBACK","YOUTUBE","SPOTIFY","SPOTIFAST / SOLOIST","APPLE MUSIC","TIDAL","CONTROLLER - ANYTIME"}));
-    if(n.items().size()!=size_t(expected+4))std::fprintf(stderr,"native rows: %zu\n",n.items().size());
-    REQUIRE(n.items().size()==size_t(expected+4));
+    if(n.items().size()!=size_t(expected+10))std::fprintf(stderr,"native rows: %zu\n",n.items().size());
+    REQUIRE(n.items().size()==size_t(expected+10));
     REQUIRE(change("key_vol_down") && change("record") && n.input("[",false,true) && change("save"));
     REQUIRE(change("key_vol_up") && change("record") && n.input("]",false,true) && change("save"));
     REQUIRE(command(8,"key_vol_up") && data["key_vol_up"]=="=" && data["key_vol_down"]=="[");

@@ -21,7 +21,11 @@ struct StationRow {
     int kind = 0;
     int volume = -1;   // 0-100; -1 = none of its own to show
 };
+enum TransportCommand : unsigned {
+    MenuNextTrack = 1u, MenuPrevTrack = 2u, MenuPlayPause = 4u, MenuNextSource = 8u, MenuPrevSource = 16u, MenuRepeat = 32u
+};
 struct Actions {
+    std::function<std::string(TransportCommand)> transport;
     std::function<std::string(const std::vector<SettingEdit>&)> save_batch;
     std::function<bool(std::map<std::string, std::string> &)> load;
     std::function<std::string(const Field &, const std::string &, const std::string &)> save; // empty = success
@@ -244,6 +248,8 @@ struct Menu {
     int local_index=0;
     const std::string &setting(const Field &) const;
     std::string display(const Field &,const std::string &) const;
+    std::string transport_help(TransportCommand) const;
+    std::string song_shortcut(bool next) const;
     int first_visible(int total) const;
     void select_row(int next,int total);
     std::vector<std::string> categories(bool advanced_only) const;

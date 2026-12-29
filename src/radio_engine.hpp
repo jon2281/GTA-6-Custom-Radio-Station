@@ -40,6 +40,8 @@ struct Station {
     // A local source with songs of its own (a station folder in a group); null = the
     // engine's local files (start's local_files, set_files).
     std::shared_ptr<const std::vector<std::wstring>> files;
+    bool vice_web = false;   // Optional dedicated YTM station, on the Windows player path.
+    bool youtube_car = false;   // classified once at registration, never in the mixer
 };
 
 struct NowPlaying {
@@ -50,6 +52,11 @@ struct NowPlaying {
     std::wstring file;    // the file the sound comes from (empty for streams and streaming apps)
     std::shared_ptr<const std::vector<uint8_t>> art;   // encoded cover picture from the streaming app, if any
 };
+
+inline bool is_player_prompt(const NowPlaying& np) {
+    return !np.title.empty() && np.text==np.title && np.file.empty() &&
+           (np.artist=="Open "+np.title+" to play" || np.artist=="Play a song in "+np.title);
+}
 
 class RadioEngine {
 public:
@@ -143,7 +150,10 @@ public:
         return own < 0 ? shuffle_.load() : own != 0;
     }
     int          station_index() const { return station_.load(); }
-    bool         media_source(int i) const { return is_spotify(i); }   // Spotify, Apple Music or TIDAL
+    bool         media_source(int i) const { return is_spotify(i); }
+    int          media_target(int i) const { return i >= 0 && i < count() ? stations_[i].media : 0; }
+    bool         youtube_car_source(int i) const { return i >= 0 && i < count() && stations_[i].youtube_car; }
+    void         set_youtube_car_mode(bool wheel) { youtube_car_mode_ = wheel; }
     size_t       station_count() const { return (size_t)count(); }
     // Adds a music source while running (any thread; e.g. a YouTube link added in game). Returns its
     // index, or -1 when the list is full (kMaxStations).
@@ -207,7 +217,7 @@ private:
     std::atomic<bool> spotify_native_selected_{false};
     std::atomic<float> spotify_outside_{0.f}, spotify_cabin_{0.f};
     std::atomic<bool> spotify_seated_{false};
-    std::atomic<bool> spotify_follow_power_{false};
+    std::atomic<bool> spotify_follow_power_{false}, youtube_car_mode_{false};
     std::atomic<bool> game_feed_{false};
     int feed_ = 0;
     mutable std::mutex spatial_mx_;

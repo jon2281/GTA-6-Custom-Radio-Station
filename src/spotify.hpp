@@ -58,6 +58,9 @@ void spotify_next();
 void spotify_prev();
 void spotify_seek_by(int ms);
 void spotify_set_shuffle(bool on);
+// -1 unavailable, 0 off, 1 on. A true setter result means queued, not confirmed.
+int spotify_phone_shuffle(bool youtube);
+bool spotify_phone_set_shuffle(bool youtube,bool on);
 // Repeat the song playing in the app `times` more times (0 = until spotify_repeat(false) or a new
 // song). The controller takes the player back to the song's start just before it ends (Spotify
 // ignores Windows' repeat-one request). spotify_state().repeat says while it lasts.

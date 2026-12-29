@@ -95,7 +95,7 @@ static bool spotify_vehicle_option(const Field &f) {
 }
 static std::string number(double n);
 static std::string effective_number(const Field &f,const std::string &value) {
-    if (!parking_option(f) && !spotify_timing(f) && !spotify_fade_level(f) && f.key!="spotify_door_muffle" && f.key!="spotify_parked_seconds" &&
+    if (!(numeric(f) && f.key.starts_with("dj_")) && !parking_option(f) && !spotify_timing(f) && !spotify_fade_level(f) && f.key!="spotify_door_muffle" && f.key!="spotify_parked_seconds" &&
         f.key!="music_boost" && f.key!="spotify_boost" && f.key!="apple_music_boost" &&
         f.key!="scrub_step_seconds" && f.key!="volume_step" &&
         f.key!="level_target" && f.key!="now_playing_seconds" &&
@@ -124,7 +124,9 @@ static std::string number(double n) {
 static std::string unit(const Field &f) {
     const auto &k = f.key;
     if (spotify_timing(f)) return " ms";
-    if (k=="spotify_parked_seconds") return " s";
+    if (k=="spotify_parked_seconds" || k=="dj_spacing_seconds") return " s";
+    if (k=="dj_local_minutes" || k=="dj_news_minutes") return " min";
+    if (k=="dj_voice_percent") return "%";
     if (k == "volume" || k == "game_radio_volume" || spotify_fade_level(f) || k == "spotify_door_muffle" ||
         k == "world_share" || k == "volume_step" || k == "outside_volume" || k == "soloist_game_volume")
         return "%";
@@ -201,6 +203,7 @@ static double step(const Field &f) {
     const auto &k = f.key;
     if (spotify_timing(f)) return k == "spotify_fade_ms" ? 10 : 50;
     if (k=="spotify_parked_seconds") return 60;
+    if (k=="dj_spacing_seconds") return 10;
     if (k == "youtube_cache_mb")
         return 256;
     if (k == "youtube_preload_mb")
@@ -272,6 +275,15 @@ static std::string named_choice(const Field &f, const std::string &s) {
         if (v == "XBOX") return "Xbox";
         if (v == "DUALSENSE") return "DualSense";
     }
+    if (f.key=="dj_youtube_web") {
+        if (s=="0") return "Spotify";
+        if (s=="1") return "YouTube Music";
+    }
+    if (f.key == "dj_voice") {
+        if (s == "0") return "Fennec";
+        if (s == "1") return "Studio male";
+        if (s == "2") return "Studio female";
+    }
     if (f.key == "now_playing") {
         if (s == "0") return "Off";
         if (s == "1") return "On radio changes";
@@ -298,6 +310,7 @@ static std::string shown(const Field &f, const std::string &s) {
     }
     if (f.kind == "choice")
         return named_choice(f, s);
+    if (f.key=="dj_news_minutes" && valid(f,s) && std::atoi(s.c_str())==0) return "Off";
     if (f.key=="spotify_parked_seconds" && valid(f,s)) {
         const int sec = std::atoi(s.c_str());
         if (sec == 0) return "Off";
@@ -379,6 +392,59 @@ bool Menu::preset_active() const {
 int Menu::binding_names() const {
     const auto *p = controls_preset(setting(*field("controls_preset")));
     return !p ? -1 : p->name == "xbox" ? 1 : p->name == "dualsense" ? 0 : -1;
+}
+struct TransportItem {
+    TransportCommand command;
+    const char *id, *label, *keyboard, *wheel, *hold, *anytime;
+};
+static constexpr TransportItem playback_actions[]={
+    {MenuPlayPause,"player.pause","Play / pause","key_pause","pad_wheel_pause","pause_hold_seconds","pad_pause"},
+    {MenuNextTrack,"player.next","Next song","key_next_track","pad_wheel_next_track",nullptr,"pad_next_track"},
+    {MenuPrevTrack,"player.prev","Previous song","key_prev_track","pad_wheel_prev_track",nullptr,"pad_prev_track"},
+    {MenuRepeat,"player.repeat","Toggle repeat","key_repeat","pad_wheel_hold_repeat","repeat_hold_seconds","pad_repeat"},
+    {MenuNextSource,"player.next_source","Next source","key_next_source","pad_wheel_hold_next_source","source_hold_seconds","pad_next_source"},
+    {MenuPrevSource,"player.prev_source","Previous source","key_prev_source","pad_wheel_hold_prev_source","source_hold_seconds","pad_prev_source"}
+};
+static const TransportItem *playback_action(const std::string &id) {
+    for (const auto &action:playback_actions) if (id==action.id) return &action;
+    return nullptr;
+}
+std::string Menu::song_shortcut(bool next) const {
+    const auto *p=controls_preset(setting(*field("controls_preset")));
+    if(!p || p->name=="keyboard")return {};
+    std::string key=binding_xbox()?"X":"Square";
+    return next?"tap "+key:"hold "+key+" for 0.8 s";
+}
+std::string Menu::transport_help(TransportCommand command) const {
+    auto binding=[&](const char *key) {
+        const auto &f=*field(key);
+        const auto &v=setting(f);
+        return v.empty() || upper(v)=="NONE" ? std::string{} : display(f,v);
+    };
+    for (const auto &a:playback_actions) if (a.command==command) {
+        std::string help=binding_xbox() ? "Press A" : "Press Cross";
+        help+=", press Enter or click. Applies on Custom when you resume.";
+        if(command==MenuRepeat)help+=" Select again before resuming to cancel.";
+        const auto keyboard=binding(a.keyboard), direct=binding(a.anytime), wheel=binding(a.wheel);
+        if (!keyboard.empty()) help+="\n\nKeyboard: "+keyboard;
+        if (!direct.empty()) help+="\nController: "+direct;
+        if (!wheel.empty()) {
+            help+="\nController: Hold D-pad Left, then ";
+            if (a.hold && std::strtod(setting(*field(a.hold)).c_str(),nullptr)>0.0)
+                help+="hold "+wheel+" for "+setting(*field(a.hold))+" s.";
+            else {
+                if(command==MenuNextTrack || command==MenuPrevTrack) {
+                    auto quick=song_shortcut(command==MenuNextTrack);
+                    if(!quick.empty())help+=quick+" or ";
+                }
+                help+="tap "+wheel+".";
+            }
+        }
+        if (command==MenuNextSource && !binding("pad_wheel_source").empty())
+            help+="\nController: Hold D-pad Left, then tap "+binding("pad_wheel_source")+".";
+        return help;
+    }
+    return {};
 }
 bool Menu::binding_xbox() const {
     const int names = binding_names();
@@ -534,10 +600,13 @@ Menu::Rows Menu::rows() const {
             }
         }
         for (auto &f : fields())
-            if (f.group == group && !shortcut(f) && show_field(f, tier))
+            if (f.group == group && !shortcut(f) && show_field(f, tier)) {
                 add(f.label, f.key, cache_size(f) && cache_preset(setting(f))<(int)std::size(cache_values)
                                       ? cache_labels[cache_preset(setting(f))]
                                       : display(f,numeric(f) ? numeric_value(f) : setting(f)), f.restart);
+                if (f.key=="dj_youtube_web" && act.transport)
+                    for (const auto &action:playback_actions) add(action.label,action.id);
+            }
     }
     if (page == 8) {
         auto tier = advanced ? Tier::advanced : Tier::regular;
@@ -947,6 +1016,10 @@ void Menu::choose() {
         if (page==4) {
             if (id=="@files") { refresh_local_files(); go(local_list); return; }
             if (id=="@links") { go(2); return; }
+            if (auto a=playback_action(id); a && act.transport && loaded) {
+                message=act.transport(a->command);
+                return;
+            }
         }
         if (!loaded) {
             message = "Reopen the menu to load settings first.";
@@ -1087,6 +1160,10 @@ View Menu::view(unsigned long long now) const {
         if (id=="game.exit") {
             v.description="Exit the game after confirmation.";
             v.detail=exit_warning;
+        }
+        if (auto a=playback_action(id)) {
+            v.description=a->label;
+            v.note=transport_help(a->command);
         }
         if (id=="@files") v.description="Browse songs, remove a song or open the music folder.";
         if (id=="@links") {

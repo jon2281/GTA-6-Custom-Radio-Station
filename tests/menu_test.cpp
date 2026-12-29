@@ -215,15 +215,15 @@ static int spotify_dialogue_flow() {
 static int spotify_preview_flow() {
     struct Option { const char *key; int def, low, high, step; const char *unit,*section; };
     const Option options[] = {
-        {"spotify_call_volume",15,0,100,1,"%","SPOTIFY FADES"},
-        {"spotify_cutscene_volume",20,0,100,1,"%","SPOTIFY FADES"},
-        {"spotify_fade_ms",120,40,500,10," ms","SPOTIFY FADES"},
-        {"spotify_hold_ms",600,0,2000,50," ms","SPOTIFY FADES"},
-        {"spotify_recovery_ms",900,100,3000,50," ms","SPOTIFY FADES"},
-        {"spotify_car_memory",1,0,1,1,"","SPOTIFY IN CARS"},
-        {"spotify_follow_game_radio",0,0,1,1,"","SPOTIFY IN CARS"},
-        {"spotify_double_tap",1,0,1,1,"","SPOTIFY IN CARS"},
-        {"spotify_door_muffle",35,0,80,1,"%","SPOTIFY IN CARS"},
+        {"spotify_call_volume",15,0,100,1,"%","SPEECH FADES"},
+        {"spotify_cutscene_volume",20,0,100,1,"%","SPEECH FADES"},
+        {"spotify_fade_ms",120,40,500,10," ms","SPEECH FADES"},
+        {"spotify_hold_ms",600,0,2000,50," ms","SPEECH FADES"},
+        {"spotify_recovery_ms",900,100,3000,50," ms","SPEECH FADES"},
+        {"spotify_car_memory",1,0,1,1,"","CAR PLAYBACK"},
+        {"spotify_follow_game_radio",0,0,1,1,"","CAR PLAYBACK"},
+        {"spotify_double_tap",1,0,1,1,"","CAR PLAYBACK"},
+        {"spotify_door_muffle",35,0,80,1,"%","CAR PLAYBACK"},
     };
     Menu m;
     auto audio=AudioPath::compatibility;
@@ -370,7 +370,7 @@ static int parking_controls_flow() {
         return i<n.items().size() && n.apply(i,val,n.items()[i].token) && n.update(UINT64_MAX);
     };
     auto r=n.items().at(index(range->key)), v=n.items().at(index(level->key));
-    T(r.tab=="PLAYBACK" && r.section=="SPOTIFY IN CARS" && r.current==31 && r.minimum==5 && r.maximum==95 && r.step==1);
+    T(r.tab=="PLAYBACK" && r.section=="CAR PLAYBACK" && r.current==31 && r.minimum==5 && r.maximum==95 && r.step==1);
     T(v.tab=="PLAYBACK" && v.section==r.section && v.current==42 && v.minimum==0 && v.maximum==100 && v.step==1);
     T(r.label=="Parked car range (m)" && v.label=="Parked car volume (%)");
     T(!apply(range->key,-1) && !apply(range->key,96) && !apply(level->key,101));
@@ -463,7 +463,7 @@ int main(int argc, char **argv) {
     T(field("radio_clock")->label=="Radio Clock" && field("radio_clock")->def=="1");
     T(field("pause_when_unfocused")->label=="Pause when unfocused" && field("pause_when_unfocused")->def=="0");
     T(values(cfg).at("radio_clock")=="1" && values(cfg).at("pause_when_unfocused")=="0");
-    T(keys.size() == 132 && !keys.count("pad_scrub_hold"));
+    T(keys.size() == 141 && keys.count("dj_voice") && keys.count("dj_youtube_web") && !keys.count("pad_scrub_hold"));
     T(keys.count("key_add_youtube") == 0 && keys.count("pad_add_youtube") == 0);
     T(field("now_playing") && field("now_playing")->def == "1" && valid(*field("now_playing"), "2"));
     T(field("now_playing_x")->tier == Tier::ini && field("now_playing_y")->tier == Tier::ini);
@@ -593,7 +593,7 @@ int main(int argc, char **argv) {
             T(b.at("pad_wheel_pause") == (p.name == "dualsense" ? "R3" : "RS"));
             T(b.at("pad_wheel_source").empty());   // sources are on the held song buttons
             // Repeat on its own face button, never sharing R3 with play / pause.
-            T(b.at("pad_wheel_hold_repeat") == (p.name == "dualsense" ? "SQUARE" : "X"));
+            T(b.at("pad_wheel_hold_repeat").empty());
         }
         // No two actions of a preset on the same key or button, except a song tap and its source hold.
         for (auto &p : controls_presets()) {

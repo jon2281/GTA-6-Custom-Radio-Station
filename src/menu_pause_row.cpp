@@ -12,6 +12,7 @@
 #include "menu_shared_pause.hpp"
 #include "menu_vise_route.hpp"
 #include "menu_vise_pause.hpp"
+#include "vise_radio_order.hpp"
 
 namespace fm::pause_row {
 namespace {
@@ -212,7 +213,10 @@ void install(LogFn log,const menu::Actions& actions,const vise_host_api_v1* host
     if(init!=MH_OK && init!=MH_ERROR_ALREADY_INITIALIZED){cr_log("UI initialization failed");return;}
     const bool can_share=radio_menu_dictionary(false);
     const bool has_api=official.supported(host);
-    const bool use_api=has_api && api15::PausePage::passes_press(host);
+    // Both plugins load before the first script tick. Radio registers first,
+    // then vise-menu registers Quit Game with its existing confirmation.
+    const bool ordered=has_api && host->abi_minor==10 && ordered_host();
+    const bool use_api=ordered || (has_api && api15::PausePage::passes_press(host));
     if(has_api && !use_api)log("native radio: VISE 0.9 or newer; using the radio's own pause row");
     const bool installed=cr_install(reinterpret_cast<uintptr_t>(game),can_share,use_api);
     const bool dictionary=cr_uses_dictionary();
@@ -241,13 +245,15 @@ void install(LogFn log,const menu::Actions& actions,const vise_host_api_v1* host
         log("native radio: preserving runner text lookup; using shared radio dictionary");
     }
     if(use_api){
-        if(!official.defer(request_radio_page,cr_settings_input)){
+        if(!official.defer(request_radio_page,cr_settings_input,ordered)){
             shutdown();
             shared=true;
             log("native radio: VISE pause setup failed; using the pause-only compatibility panel.");
             return;
         }
-        if(actions.request_exit_game){
+        if(ordered){
+            cr_log("VISE 1.1.0 top-level Custom Radio Settings enabled; Quit Game stays with vise-menu");
+        }else if(actions.request_exit_game){
             if(cr_exit_sidebar_supported() && exit_page.supported(host))
                 exit_page.defer(request_exit_page,cr_settings_input);
             else cr_log("Exit Game available in Advanced only (sidebar navigation unavailable)");
