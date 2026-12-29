@@ -1,5 +1,7 @@
 # Vice Air Radio credits
 
+This branch includes additional preview changes by jon2281, December 29, 2026. [Preview details](README.md)
+
 [mastersword64](https://github.com/mastersword64/GTA6-FM) created GTA6-FM. [kunaiss and the Custom Radio contributors](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/tree/v2.0.0) built the PC port and the radio code Vice Air builds on. The released Vice Air R5.4 changes by [jon2281](https://github.com/jon2281) are dated December 27, 2026.
 
 Thank you to gcardoso93 for radio metadata and playback fixes, Switchbladd for the native settings and controls, JaredWogan for threaded audio support, and Mbappinho for media session handling. See the [original acknowledgments](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.0.0/README.md#credits) and [contributors](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/graphs/contributors). The phone draws inspiration from [FruityMusic by hadobedo](https://github.com/hadobedo/FruityMusic). Thanks to vise-trailer and Palmshift for the handset approach and [MathGus](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/pull/80) for the Linux host concept.
