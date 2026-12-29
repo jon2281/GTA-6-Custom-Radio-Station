@@ -225,7 +225,7 @@ void install(LogFn log,const menu::Actions& actions,const vise_host_api_v1* host
     const bool has_api=official.supported(host);
     // Both plugins load before the first script tick. Radio registers first,
     // then vise-menu registers Quit Game with its existing confirmation.
-    const bool ordered=has_api && host->abi_minor==10 && ordered_host();
+    const bool ordered=has_api && ordered_host(host->abi_minor);
     const bool use_api=ordered || (has_api && api15::PausePage::passes_press(host));
     if(has_api && !use_api)log("native radio: VISE 0.9 or newer; using the radio's own pause row");
     const bool installed=cr_install(reinterpret_cast<uintptr_t>(game),can_share,use_api);
@@ -262,10 +262,11 @@ void install(LogFn log,const menu::Actions& actions,const vise_host_api_v1* host
             return;
         }
         if(ordered){
-            // Only the verified host supports both pass-through and top-level ordering.
+            // Only the verified hosts support both pass-through and top-level ordering.
             if(!rewind_page.supported(host) || !rewind_page.defer(request_rewind_page,cr_settings_input,true))
                 cr_log("Rewind Settings unavailable; leaving radio and Quit Game unchanged");
-            cr_log("VISE 1.1.0 top-level settings enabled; Quit Game stays with vise-menu");
+            cr_log(host->abi_minor==11 ? "VISE 1.2.0 top-level settings enabled; Quit Game stays with vise-menu"
+                                            : "VISE 1.1.0 top-level settings enabled; Quit Game stays with vise-menu");
         }else if(actions.request_exit_game){
             if(cr_exit_sidebar_supported() && exit_page.supported(host))
                 exit_page.defer(request_exit_page,cr_settings_input);

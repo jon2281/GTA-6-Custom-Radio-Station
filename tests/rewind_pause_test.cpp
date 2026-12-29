@@ -35,10 +35,12 @@ bool route(void* p){return p==&opens;}
 std::string_view label(const Entry& e){return {e.label.data,e.label.len};}
 }
 #define CHECK(x) do {if(!(x)){std::fprintf(stderr,"failed %d: %s\n",__LINE__,#x);return 1;}}while(false)
-int main(){
+int main(int argc, char** argv){
+    const bool newer=argc==2 && std::string_view(argv[1])=="--vise-120";
+    CHECK(argc==1 || newer);
     struct Stub {vise_host_api_v1 host{};Operations extension{};} fake{};
     auto& host=fake.host;
-    host.abi_major=1;host.abi_minor=10;host.size=sizeof(fake);
+    host.abi_major=1;host.abi_minor=newer?11:10;host.size=sizeof(fake);
     host.query_capability=capability;
     Operations operations{add,remove,active,restore};
     std::memcpy(reinterpret_cast<unsigned char*>(&fake)+offset,&operations,sizeof(operations));

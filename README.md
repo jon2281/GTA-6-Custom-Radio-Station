@@ -17,11 +17,15 @@ With Custom playing, open Home and use the rightmost button under Reminders for 
 
 This build adds ignition and source switching checks, paired keyboard and controller prompts, cover art, and diagnostics for timed news. The news setting defines a minimum listening time. A full Weazel bulletin and a clean return to music still need a listening check. Local Vice Air reports are separate.
 
+### VISE menus
+
+The radio recognizes the official Windows x64 VISE 1.1.0 and 1.2.0 cores for top-level Custom Radio Settings and Rewind Settings. Other builds keep the compatibility path. Quit Game stays with the VISE menu. Check all three rows in the game after a runtime update.
+
 ### Build and test
 
 Follow the [direct build guide](BUILD-VICE-AIR.md). The radio source includes the small timing header needed for the integration tests. No local paths, accounts, new recordings or game files are required for the core tests. The release patch, setup and Studio documentation describe R5.4. Do not reapply that patch to this branch.
 
-The rebuilt radio and 24 offline tests passed. A successful image binding in the log does not establish that the game drew it.
+The rebuilt radio and 25 offline tests passed. A successful image binding in the log does not establish that the game drew it.
 
 ## Pairing
 

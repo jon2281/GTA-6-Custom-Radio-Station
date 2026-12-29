@@ -5,11 +5,14 @@ project(Gta6CustomRadio LANGUAGES C CXX RC)
 set(VISE_ROOT "" CACHE PATH "Path to a VISE repository checkout")
 find_package(VISE 0.1 CONFIG QUIET)
 if(NOT TARGET vise::sdk_cpp)
-    if(NOT EXISTS "${VISE_ROOT}/sdk/include/vise_game.hpp")
+    if(NOT EXISTS "${VISE_ROOT}/sdk/include/vise_game.hpp" OR
+       NOT EXISTS "${VISE_ROOT}/core/include/vise/game_ui.hpp")
         message(FATAL_ERROR "VISE SDK not found. Pass -DCMAKE_PREFIX_PATH=<sdk-install> or -DVISE_ROOT=<VISE checkout>.")
     endif()
     add_library(vise_sdk_local INTERFACE)
-    target_include_directories(vise_sdk_local INTERFACE "${VISE_ROOT}/sdk/include")
+    # The installed SDK includes vise/game_ui.hpp. In a checkout it lives in core.
+    target_include_directories(vise_sdk_local INTERFACE
+        "${VISE_ROOT}/sdk/include" "${VISE_ROOT}/core/include")
     target_compile_features(vise_sdk_local INTERFACE cxx_std_20)
     add_library(vise::sdk_cpp ALIAS vise_sdk_local)
 endif()
@@ -148,6 +151,7 @@ foreach(t entry_power_test tenet_dedup_test rewind_pause_test mission_scene tene
 endforeach()
 
 target_link_libraries(rewind_pause_test PRIVATE vise::sdk_cpp)
+add_test(NAME rewind_pause_vise_120 COMMAND rewind_pause_test --vise-120)
 
 add_executable(vice_bubble_test EXCLUDE_FROM_ALL tests/vice_bubble_test.cpp)
 target_include_directories(vice_bubble_test PRIVATE src)
