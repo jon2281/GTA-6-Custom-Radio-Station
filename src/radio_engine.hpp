@@ -51,11 +51,12 @@ struct NowPlaying {
     double pos_s = 0, len_s = 0;   // position / length of the current song in seconds (0 = unknown)
     std::wstring file;    // the file the sound comes from (empty for streams and streaming apps)
     std::shared_ptr<const std::vector<uint8_t>> art;   // encoded cover picture from the streaming app, if any
+    bool player_prompt = false;   // the player is missing or has no song loaded
 };
 
 inline bool is_player_prompt(const NowPlaying& np) {
-    return !np.title.empty() && np.text==np.title && np.file.empty() &&
-           (np.artist=="Open "+np.title+" to play" || np.artist=="Play a song in "+np.title);
+    return np.player_prompt || (!np.title.empty() && np.text==np.title && np.file.empty() &&
+           (np.artist=="Open "+np.title+" to play" || np.artist=="Play a song in "+np.title));
 }
 
 class RadioEngine {
@@ -187,7 +188,8 @@ public:
 private:
     void worker();
     void publish_title(const std::string& text, const std::string& song, const std::string& artist,
-                       const std::wstring& file = {}, std::shared_ptr<const std::vector<uint8_t>> art = {});
+                       const std::wstring& file = {}, std::shared_ptr<const std::vector<uint8_t>> art = {},
+                       bool player_prompt = false);
 
     mutable std::mutex title_mx_;
     NowPlaying np_;

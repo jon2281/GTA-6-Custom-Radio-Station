@@ -120,7 +120,7 @@ inline SourceOf wheel_source(const StationControls& c, int sources, bool pressed
 
 struct CardSong {
     std::string title, artist;   // title empty: no song (yet)
-    bool prompt=false;           // temporary "open player" message during a skip
+    bool prompt = false;         // a player prompt can arrive between two songs
 };
 
 struct NowPlayingCard {
@@ -197,7 +197,7 @@ struct NowPlayingCard {
         // one (a station of yours with a YouTube link may take a few seconds to start).
         if (radio_ms && (t.custom_tuned || c.live)) {
             const CardSong s = song();
-            if (!s.title.empty() && !(s.prompt && skip_ms)) {
+            if (!s.title.empty() && !(skip_ms && s.prompt)) {
                 show(s, c.cur, t.now);
                 radio_ms = 0;
                 why = "station";
@@ -208,7 +208,7 @@ struct NowPlayingCard {
         // A source was just switched: the new source's song, once it has one.
         if (src_ms) {
             const CardSong s = song();
-            if (t.seq != src_seq && !s.title.empty() && !(s.prompt && skip_ms)) {
+            if (t.seq != src_seq && !s.title.empty() && !(skip_ms && s.prompt)) {
                 show(s, c.cur, t.now);
                 src_ms = 0;
                 why = "source";
