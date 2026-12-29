@@ -143,7 +143,7 @@ Formats the mod can't play, such as Opus, are converted to MP3 by the server, wh
 
 With game audio on, open the **Stations** tab in the Custom Radio settings, turn on **Multiple stations** (or set `separate_stations=1` in `radio.ini`) and restart the game. Custom then plays your `music` folder, and every other source gets a station of its own on the radio wheel:
 
-- **A folder in `stations`** is a station. Put songs and a square `logo.png` in it: that's its logo on the wheel (with VISE 0.4 or newer) and on the Now Playing card. Restart the game after changing a logo.
+- **A folder in `stations`** is a station. Put songs and a square `logo.png` in it: that's its logo on the wheel (with VISE 0.4 or newer) and on the Now Playing card. Without a `logo.png`, the station's logo is the cover art of its first song that has one (kept as `logo-from-songs.jpg`). Restart the game after changing a logo.
 - **Spotify, Apple Music, TIDAL, the Media app, each YouTube link, each internet radio stream and each Plex or Subsonic playlist** you turned on become stations too. The mod makes a small folder for each one in `stations`, to keep its number, logo and settings.
 - **Only want some of them?** In **Music sources → Your sources**, switch off the ones you don't want as stations (the apps have their own switches in that tab). They come off Custom right away, and their stations go the next time the game starts.
 
@@ -253,7 +253,7 @@ Open **Pause → Custom Radio Settings**, directly below **Settings**. There's n
 | Carry on after a restart | Turn on **Sources → Remember song position**. When the game starts again, Custom plays the song you were on, from where you left it. It works for the music folder, YouTube and SoundCloud links, Plex and Subsonic. Spotify, Apple Music and TIDAL remember on their own. |
 | Resume where I left off when tuning back in | Turn off **Playback → Radio Clock**. By default, track lists keep moving while you're tuned away or out of range. Pausing stops the clock. Spotify and live streams are excluded. |
 | Even out quiet and loud songs | **Playback → Even out song volume** is on by default. Custom uses ReplayGain tags or measures the track. Adjust the target under **Advanced → Audio**. Changes start with the next song. |
-| Hear Custom in other cars | With game audio on, set **World → Genre filter** to **Any taste**, then adjust **Custom Radio chance**. At 10%, about one in ten eligible station choices is Custom. Fixed stations and radios already playing don't change. Choose **Off** to stop new picks. For different chances in cars and in places (shops, bars, clubs), set `car_share` and `place_share` in `radio.ini`. |
+| Hear Custom in other cars | With game audio on, set **World → Genre filter** to **Any taste**, then adjust **Custom Radio chance**. At 10%, about one in ten eligible station choices is Custom. Clubs and shops with one fixed station play Custom by the same chance (**Clubs and shops with fixed music**). Radios already playing don't change. Choose **Off** to stop new picks. For different chances in cars and in places (shops, bars, clubs), set `car_share` and `place_share` in `radio.ini`. |
 | Rename the station | Edit **Appearance → Station name**, save and reopen the wheel. |
 | See the lyrics | Turn on **Appearance → Show lyrics**. The current synced line of the song playing on Custom shows at the bottom of the screen. |
 
@@ -313,7 +313,7 @@ After **1**, setup asks whether to **also install Kerosene**, the mod menu. The 
 
 **Enter** chooses 2 if the installer finds any signs of VISE, even an incomplete installation. Otherwise it chooses 1. If you see **No complete VISE install detected**, choose **1** to install VISE unless your runner provides its own compatible loader.
 
-Custom Radio has been tested with **VISE 0.4.0, 0.5.0, 0.5.2, 0.6.2, 0.7.1, 0.8.0, 0.9.0, 0.9.1 and 0.9.5**. The newest, 0.9.5, is recommended. **Update Custom Radio before VISE, or both together:** Custom Radio 1.9.2 and older can't open their settings on VISE 0.9. If one of these is already working, choose **2** to update just the radio. Other versions may work. If setup reports an incompatible interface, the radio won't load with that version.
+Custom Radio has been tested with **VISE 0.4.0, 0.5.0, 0.5.2, 0.6.2, 0.7.1, 0.8.0, 0.9.0, 0.9.1, 0.9.5, 0.9.7, 0.9.8, 0.9.10, 1.1.0 and 1.2.0**. The newest, 1.2.0, is recommended. **Update Custom Radio before VISE, or both together:** Custom Radio 1.9.2 and older can't open their settings on VISE 0.9. If one of these is already working, choose **2** to update just the radio. Other versions may work. If setup reports an incompatible interface, the radio won't load with that version.
 
 <details>
 <summary>Command-line installs</summary>
@@ -455,7 +455,7 @@ cmake -S . -B build -A x64 -DVISE_ROOT=vise-sdk-src
 cmake --build build --config Release
 ```
 
-Output: `build\modules\Release\gta6-custom-radio.asi`. The release build uses the newest VISE SDK (0.9.5, ABI 1.10) but still loads on hosts back to ABI 1.1 (VISE 0.4.0): it checks for the 1.1 table itself and uses newer host functions only when the host has them. CI runs offline pause menu tests against VISE 0.4.0 and 0.6.2. Those tests don't cover future VISE versions.
+Output: `build\modules\Release\gta6-custom-radio.asi`. The release build pins the VISE 1.2.0 SDK (ABI 1.11) but still loads on hosts back to ABI 1.1 (VISE 0.4.0): it checks for the 1.1 table itself and uses newer host functions only when the host has them. CI runs offline pause menu tests against VISE 0.4.0 and 0.6.2. Those tests don't cover future VISE versions.
 
 For a Windows release with the optional Soloist worker, run `.\soloist\Build.ps1` from the repository root in PowerShell. This compiles and self-tests the worker with the system .NET Framework compiler. Copy `soloist\out\Soloist.Native.exe` next to `radio.ini` on Vodka. The release packaging workflow performs this step automatically.
 

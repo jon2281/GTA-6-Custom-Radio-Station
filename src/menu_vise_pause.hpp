@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <string>
+#include <string_view>
 
 // Keep the release plugin's minimum host at ABI 1.1. VISE appends new
 // operations to its public table; do not require them just to load the ASI.
@@ -54,6 +56,7 @@ class PausePage {
     bool owns=false;
     bool pending=false;
     bool direct=false;
+    std::string row_label;   // Keep the registered label alive until the row is removed.
 
     bool matches(vise_handle_t h) const {
         return row.id && row.id==h.id && row.generation==h.generation;
@@ -108,16 +111,16 @@ public:
         return true;
     }
     enum class Result { idle, added, failed };
-    Result register_on_tick(bool exit_row=false,bool rewind_row=false) {
+    Result register_on_tick(bool exit_row=false, std::string_view custom_label={}) {
         if(!pending)return Result::idle;
         pending=false;
         static constexpr char label[]="Custom Radio Settings";
         static constexpr char exit_label[]="Exit Game";
-        static constexpr char rewind_label[]="Rewind Settings";
-        const vise_str_view_t text = rewind_row ? vise_str_view_t{rewind_label,sizeof(rewind_label)-1}
-                                            : exit_row ? vise_str_view_t{exit_label,sizeof(exit_label)-1}
-                                              : vise_str_view_t{label,sizeof(label)-1};
-        // VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL. The legacy SDK has no named flag.
+        row_label.assign(custom_label);
+        const vise_str_view_t text = !row_label.empty()
+                                         ? vise_str_view_t{row_label.data(),row_label.size()}
+                                         : (exit_row ? vise_str_view_t{exit_label,sizeof(exit_label)-1}
+                                                     : vise_str_view_t{label,sizeof(label)-1});
         const Entry entry{sizeof(Entry),direct ? 1u : 0u,text,select,command,this};
         vise_handle_t handle{};
         if(ops.add(ctx,&entry,&handle)!=VISE_OK || !handle.id)return Result::failed;

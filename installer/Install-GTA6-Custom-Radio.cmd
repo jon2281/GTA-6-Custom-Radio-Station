@@ -187,6 +187,39 @@ function Resolve-RunnerDir([string]$raw) {
     return $p
 }
 
+# True for a folder that exists on this PC's own drives (not a network share, which may be off: #143 follow-up).
+function Test-LocalFolder([string]$path) {
+    try {
+        if ([string]::IsNullOrWhiteSpace($path) -or $path.StartsWith('\\')) { return $false }
+        $drive = New-Object System.IO.DriveInfo ([System.IO.Path]::GetPathRoot($path))
+        if ($drive.DriveType -ne [System.IO.DriveType]::Fixed -and $drive.DriveType -ne [System.IO.DriveType]::Removable) { return $false }
+        return [System.IO.Directory]::Exists($path)
+    } catch { return $false }
+}
+
+# The .exe files in `root` and up to `depth` folders below it. A folder that can't be read (a link to a network
+# share that isn't there, no permission...) is skipped instead of stopping the whole search; links aren't followed.
+function Get-ExeFilesSafe([string]$root, [int]$depth) {
+    # Returned unrolled (no leading comma), so @(...) around a call holds the files, not one array.
+    $out = New-Object System.Collections.Generic.List[System.IO.FileInfo]
+    $todo = New-Object System.Collections.Generic.Stack[object]
+    try { $todo.Push(@((New-Object System.IO.DirectoryInfo $root), 0)) } catch { return $out.ToArray() }
+    while ($todo.Count -gt 0) {
+        $item = $todo.Pop()
+        $dir = $item[0]
+        $level = [int]$item[1]
+        try { foreach ($f in $dir.EnumerateFiles('*.exe')) { $out.Add($f) } } catch { }
+        if ($level -ge $depth) { continue }
+        try {
+            foreach ($sub in $dir.EnumerateDirectories()) {
+                if ($sub.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+                $todo.Push(@($sub, ($level + 1)))
+            }
+        } catch { }
+    }
+    return $out.ToArray()
+}
+
 function Find-RunnerFolders {
     $seen = @{}
     $list = New-Object System.Collections.Generic.List[string]
@@ -208,16 +241,18 @@ function Find-RunnerFolders {
         (Join-Path $env:USERPROFILE 'Documents'), (Join-Path $env:USERPROFILE 'Games'),
         (Join-Path $env:LOCALAPPDATA 'cnf-larp'), (Join-Path $env:LOCALAPPDATA 'Programs')
     )
-    foreach ($drive in @(Get-PSDrive -PSProvider FileSystem -ErrorAction SilentlyContinue)) {
-        if ($drive.Root) {
-            $roots += (Join-Path $drive.Root 'Games')
-            $roots += (Join-Path $drive.Root 'GTA6')
-            $roots += (Join-Path $drive.Root 'GTA 6')
-        }
+    # Local drives only: a network drive (a NAS that is off) can't be reached and stopped the installer.
+    $drives = @()
+    try { $drives = @([System.IO.DriveInfo]::GetDrives() | Where-Object { $_.DriveType -eq [System.IO.DriveType]::Fixed }) } catch { }
+    foreach ($drive in $drives) {
+        $root = $drive.RootDirectory.FullName
+        $roots += (Join-Path $root 'Games')
+        $roots += (Join-Path $root 'GTA6')
+        $roots += (Join-Path $root 'GTA 6')
     }
     foreach ($root in $roots) {
-        if (-not (Test-Path -LiteralPath $root -PathType Container)) { continue }
-        foreach ($f in @(Get-ChildItem -LiteralPath $root -Filter '*.exe' -File -Recurse -Depth 5 -ErrorAction SilentlyContinue)) {
+        if (-not (Test-LocalFolder $root)) { continue }
+        foreach ($f in @(Get-ExeFilesSafe $root 5)) {
             if (Test-RunnerExeName $f.Name) { & $add $f.DirectoryName }
         }
     }
@@ -336,9 +371,10 @@ function Select-ViseMode($state, [switch]$SkipVise) {
     if (!$state.Complete) {
         Write-Warn 'No complete VISE install detected. Without a compatible loader the radio will not load.'
     } elseif (!$state.Version) {
-        Write-Warn 'VISE version unknown. It may not work with this build. Tested with VISE 0.4.0, 0.5.0, 0.5.2, 0.6.2, 0.7.1, 0.8.0, 0.9.0, 0.9.1 and 0.9.5.'
-    } elseif ($state.Version -notin '0.4.0','0.5.0','0.5.2','0.6.2','0.7.1','0.8.0','0.9.0','0.9.1','0.9.5') {
-        Write-Warn "VISE $($state.Version) may not work with this build. Tested with VISE 0.4.0, 0.5.0, 0.5.2, 0.6.2, 0.7.1, 0.8.0, 0.9.0, 0.9.1 and 0.9.5."
+        Write-Warn 'VISE version unknown. It may not work with this build. Tested with VISE 0.4.0, 0.5.0, 0.5.2, 0.6.2, 0.7.1, 0.8.0, 0.9.0, 0.9.1, 0.9.5, 0.9.7, 0.9.8, 0.9.10, 1.1.0 and 1.2.0.'
+    } elseif ($state.Version -notin '0.4.0','0.5.0','0.5.2','0.6.2','0.7.1','0.8.0','0.9.0','0.9.1','0.9.5','0.9.7','0.9.8','0.9.10','1.1.0','1.2.0') {
+        # (VISE 1.1.0 and 1.2.0 write "abi": "1.1" in vise-bundle.json; their host tables are ABI 1.10 and 1.11.)
+        Write-Warn "VISE $($state.Version) may not work with this build. Tested with VISE 0.4.0, 0.5.0, 0.5.2, 0.6.2, 0.7.1, 0.8.0, 0.9.0, 0.9.1, 0.9.5, 0.9.7, 0.9.8, 0.9.10, 1.1.0 and 1.2.0."
     } else {
         Write-Info "Detected VISE $($state.Version)."
     }
@@ -528,6 +564,16 @@ function Get-RadioLayout([string]$dir) {
     [pscustomobject]@{ Bin=$dir; Integrated=$integrated; Incomplete=$incomplete; Target=$target; Data=$data }
 }
 
+# True when xinput1_4.dll is VISE's own loader (its file details say VISE, or it has VISE's proxy marker).
+function Test-ViseLoader([string]$file) {
+    try {
+        $info = (Get-Item -LiteralPath $file).VersionInfo
+        if ($info.ProductName -eq 'VISE' -or $info.FileDescription -like 'VISE XInput*') { return $true }
+        $text = [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes($file))
+        return $text.Contains('vise_xinput_proxy_marker')
+    } catch { return $false }
+}
+
 function Test-RadioLayout($layout, [switch]$Uninstall, [switch]$KeepVise) {
     $bin = $layout.Bin
     if ($layout.Incomplete) {
@@ -552,11 +598,19 @@ function Test-RadioLayout($layout, [switch]$Uninstall, [switch]$KeepVise) {
         Write-Info 'Using the integrated host and its radio profile. Leave the built-in radio off.'
     } elseif (!$KeepVise -and (Test-Path -LiteralPath (Join-Path $bin 'xinput1_4.dll')) -and
         !(Get-ViseState $bin).Managed) {
-        Write-Warn 'This runner already has an XInput loader (possibly Weather Fix). VISE would replace it.'
-        if ((Test-Path -LiteralPath (Join-Path $bin 'xinput1_4.dll.pre-vise.bak')) -or
-            !(Read-YesNo '  Let VISE back up and replace the current loader?' $false)) {
-            Write-Err 'Installation stopped before replacing the loader. Verify the existing loader and backup first.'
-            return $false
+        if (Test-ViseLoader (Join-Path $bin 'xinput1_4.dll')) {
+            # VISE's own loader without the rest of VISE: left over from an earlier install (a runner update can
+            # remove vise_core.dll and keep the loader and its backup, #143). VISE's installer repairs it.
+            Write-Info 'Found VISE''s own XInput loader without the rest of VISE (left from an earlier install). VISE will repair it.'
+        } else {
+            Write-Warn 'This runner already has an XInput loader (possibly Weather Fix). VISE would replace it.'
+            if (Test-Path -LiteralPath (Join-Path $bin 'xinput1_4.dll.pre-vise.bak')) {
+                Write-Info 'There is already an earlier backup (xinput1_4.dll.pre-vise.bak). VISE keeps it and saves this loader as a new backup.'
+            }
+            if (!(Read-YesNo '  Let VISE back up and replace the current loader?' $false)) {
+                Write-Err 'Installation stopped before replacing the loader. Nothing was changed.'
+                return $false
+            }
         }
     }
     return $true
@@ -625,6 +679,15 @@ function Copy-ModFiles([string]$src, [string]$dir, [string]$profilePath) {
             if ((Test-Path -LiteralPath $from -PathType Leaf) -and !(Test-Path -LiteralPath $to)) {
                 Copy-Item -LiteralPath $from -Destination $to
             }
+        }
+    }
+    # Ship built-in language packs (updating them in place) without removing user-added packs.
+    $srcLang = Join-Path $srcData 'lang'
+    $langDir = Join-Path $data 'lang'
+    if (Test-Path -LiteralPath $srcLang -PathType Container) {
+        New-Item -ItemType Directory -Force -Path $langDir | Out-Null
+        foreach ($pack in Get-ChildItem -LiteralPath $srcLang -File -Filter '*.ini') {
+            Copy-Item -LiteralPath $pack.FullName -Destination (Join-Path $langDir $pack.Name) -Force
         }
     }
     # Earlier versions' song fingerprints: no longer used (Custom is a native station).

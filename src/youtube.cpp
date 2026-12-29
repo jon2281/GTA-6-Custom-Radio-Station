@@ -1,4 +1,5 @@
 // youtube.cpp  --  YouTube / YouTube Music playlists for the Custom station (see youtube.hpp).
+#include "unzip.hpp"
 #include "youtube.hpp"
 #include "json_lite.hpp"
 #include "server_music.hpp"
@@ -125,6 +126,26 @@ HANDLE start_hidden(const std::wstring& cmd, HANDLE in, HANDLE out, HANDLE err, 
                                        EXTENDED_STARTUPINFO_PRESENT,
                                    nullptr, g_tools.c_str(), &si.StartupInfo, &pi);
     DeleteProcThreadAttributeList(attrs);
+    if (!ok && n) {
+        // Some Windows layers (older Wine / Proton) refuse the handle list: start it the plain way, which passes on
+        // every inheritable handle (the pipes are made inheritable only around this, so that is safe enough).
+        STARTUPINFOW plain{};
+        plain.cb = sizeof plain;
+        plain.dwFlags = STARTF_USESTDHANDLES;
+        plain.hStdInput = in;
+        plain.hStdOutput = out;
+        plain.hStdError = err;
+        c = cmd;
+        if (CreateProcessW(nullptr, c.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW | priority | CREATE_SUSPENDED,
+                           nullptr, g_tools.c_str(), &plain, &pi)) {
+            static std::atomic<bool> told{false};
+            if (!told.exchange(true)) L("youtube: started the tools without a handle list (this Windows layer refused it)");
+            if (job) AssignProcessToJobObject(job, pi.hProcess);
+            ResumeThread(pi.hThread);
+            CloseHandle(pi.hThread);
+            return pi.hProcess;
+        }
+    }
     if (!ok) return nullptr;
     if (job) AssignProcessToJobObject(job, pi.hProcess);
     ResumeThread(pi.hThread);
@@ -223,45 +244,131 @@ bool run(const std::wstring& cmd, std::string& out, DWORD timeout_ms, DWORD* cod
 
 // YouTube's titles in the language of Windows: without it YouTube answers in English and shows a translated
 // title where the uploader gave one, so German videos came with English titles (issue #81).
+// yt-dlp takes only YouTube's own language codes (case-sensitive) and stops with an error on any other, which left
+// every playlist empty on Traditional Chinese Windows ("zh-Hant", issue #138). So Windows' language is matched to
+// that list, and nothing is passed when it isn't in it.
+static const wchar_t* const kYoutubeLangs[] = {
+    L"af", L"az", L"id", L"ms", L"bs", L"ca", L"cs", L"da", L"de", L"et", L"en-IN", L"en-GB", L"en", L"es",
+    L"es-419", L"es-US", L"eu", L"fil", L"fr", L"fr-CA", L"gl", L"hr", L"zu", L"is", L"it", L"sw", L"lv", L"lt",
+    L"hu", L"nl", L"no", L"uz", L"pl", L"pt-PT", L"pt", L"ro", L"sq", L"sk", L"sl", L"sr-Latn", L"fi", L"sv", L"vi",
+    L"tr", L"be", L"bg", L"ky", L"kk", L"mk", L"mn", L"ru", L"sr", L"uk", L"el", L"hy", L"iw", L"ur", L"ar", L"fa",
+    L"ne", L"mr", L"hi", L"as", L"bn", L"pa", L"gu", L"or", L"ta", L"te", L"kn", L"ml", L"si", L"th", L"lo", L"my",
+    L"ka", L"am", L"km", L"zh-CN", L"zh-TW", L"zh-HK", L"ja", L"ko"
+};
+
+static bool youtube_lang_known(const std::wstring& code)
+{
+    for (const wchar_t* c : kYoutubeLangs)
+        if (code == c) return true;
+    return false;
+}
+
+// Windows' language tag ("de-DE", "zh-Hant-TW", "sr-Latn-RS"...) as one of YouTube's codes, or "" for none.
+static std::wstring youtube_lang_code(const std::wstring& tag)
+{
+    std::vector<std::wstring> part;
+    for (size_t at = 0; at <= tag.size();) {
+        const size_t dash = std::min(tag.find(L'-', at), tag.size());
+        part.push_back(tag.substr(at, dash - at));
+        at = dash + 1;
+    }
+    const std::wstring lang = part.empty() ? L"" : part[0];
+    std::wstring script, region;
+    for (size_t i = 1; i < part.size(); ++i) {
+        if (part[i].size() == 4) script = part[i];
+        else if (part[i].size() == 2 || part[i].size() == 3) region = part[i];
+    }
+    std::wstring code;
+    if (lang == L"zh") {
+        if (region == L"HK") code = L"zh-HK";
+        else if (region == L"TW" || region == L"MO" || script == L"Hant") code = L"zh-TW";
+        else code = L"zh-CN";
+    } else if (lang == L"he") code = L"iw";
+    else if (lang == L"nb" || lang == L"nn") code = L"no";
+    else if (lang == L"sr" && script == L"Latn") code = L"sr-Latn";
+    else if (lang == L"pt" && region == L"PT") code = L"pt-PT";
+    else if (lang == L"fr" && region == L"CA") code = L"fr-CA";
+    else if (lang == L"es" && region == L"US") code = L"es-US";
+    else if (lang == L"es" && !region.empty() && region != L"ES") code = L"es-419";   // Latin America
+    else if (lang == L"tl") code = L"fil";
+    else code = lang;
+    if (code.empty() || code == L"en" || !youtube_lang_known(code)) return std::wstring();   // English: YouTube's default
+    return code;
+}
+
 std::wstring youtube_lang_arg()
 {
     static const std::wstring arg = [] {
         wchar_t name[LOCALE_NAME_MAX_LENGTH] = {};
         if (!LCIDToLocaleName(MAKELCID(GetUserDefaultUILanguage(), SORT_DEFAULT), name, LOCALE_NAME_MAX_LENGTH, 0))
             return std::wstring();
-        std::wstring tag = name;   // "de-DE", "zh-TW", ...
-        std::wstring lang = tag.substr(0, tag.find(L'-'));
-        if (lang == L"zh") lang = (tag == L"zh-TW" || tag == L"zh-HK" || tag == L"zh-MO") ? L"zh-Hant" : L"zh-Hans";
-        if (lang.empty() || lang == L"en" || lang.size() > 8 ||
-            lang.find_first_not_of(L"abcdefghijklmnopqrstuvwxyzHantHans-") != std::wstring::npos)
-            return std::wstring();   // English is YouTube's default anyway
-        return L" --extractor-args " + q(L"youtube:lang=" + lang);
+        const std::wstring code = youtube_lang_code(name);
+        return code.empty() ? std::wstring() : L" --extractor-args " + q(L"youtube:lang=" + code);
     }();
     return arg;
 }
 
+// yt-dlp.exe unpacks itself into a temporary folder each time it starts, and under Wine / Proton its safety check
+// refuses that folder ("Security validation failure: unexpected name of application's home directory", #147). There,
+// yt-dlp's unpacked Windows build (yt-dlp_win.zip, a folder with yt-dlp.exe) is used instead, and also anywhere the
+// single exe has shown that error.
+bool on_wine()
+{
+    static const bool wine = GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "wine_get_version") != nullptr;
+    return wine;
+}
+std::atomic<bool> g_unpacked_ytdlp{false};   // the single exe failed that check here
+bool use_unpacked_ytdlp() { return on_wine() || g_unpacked_ytdlp.load(); }
+std::wstring ytdlp_dir() { return g_tools + L"\\yt-dlp-win"; }
+std::wstring ytdlp_exe() { return use_unpacked_ytdlp() ? ytdlp_dir() + L"\\yt-dlp.exe" : g_tools + L"\\yt-dlp.exe"; }
+// The single exe's error under Wine: from now on the unpacked build (downloaded at the next use).
+void note_ytdlp_error(const std::string& text)
+{
+    if (text.find("Security validation failure") != std::string::npos && !g_unpacked_ytdlp.exchange(true))
+        L("youtube: yt-dlp.exe can't unpack itself here (Wine / Proton?): switching to yt-dlp's unpacked build");
+}
+
 std::wstring ytdlp_cmd(const std::wstring& args)
 {
-    return q(g_tools + L"\\yt-dlp.exe") + L" --no-config --no-warnings --js-runtimes " +
+    return q(ytdlp_exe()) + L" --no-config --no-warnings --js-runtimes " +
            q(L"deno:" + g_tools + L"\\deno.exe") + L" --ffmpeg-location " + q(g_tools) + youtube_lang_arg() + L" " + args;
 }
 
 // ---- downloads ------------------------------------------------------------------------------
-bool download(const std::wstring& url, const std::wstring& file)
+// One try at a download with one way of reaching the internet. why: the step that failed and Windows' error.
+bool download_once(const std::wstring& url, const std::wstring& file, DWORD access, std::string& why)
 {
     URL_COMPONENTS uc{sizeof uc};
     wchar_t host[256], path[4096];
     uc.lpszHostName = host; uc.dwHostNameLength = 256;
     uc.lpszUrlPath = path; uc.dwUrlPathLength = 4096;
-    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return false;
-    HINTERNET ses = WinHttpOpen(L"GTA6CustomRadio/1.2", WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, nullptr, nullptr, 0);
-    if (!ses) ses = WinHttpOpen(L"GTA6CustomRadio/1.2", WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, nullptr, nullptr, 0);
-    if (!ses) return false;
+    char msg[160];
+    auto fail = [&](const char* step) {
+        snprintf(msg, sizeof msg, "%s (Windows error %lu)", step, GetLastError());
+        why = msg;
+        return false;
+    };
+    if (!WinHttpCrackUrl(url.c_str(), 0, 0, &uc)) return fail("bad address");
+    HINTERNET ses = WinHttpOpen(L"GTA6CustomRadio/1.2", access, nullptr, nullptr, 0);
+    if (!ses) return fail("couldn't open the internet session");
+    // Older Windows 10 builds don't always offer TLS 1.2 by default; GitHub needs it.
+    DWORD protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+#ifdef WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3
+    protocols |= WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_3;
+#endif
+    if (!WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols)) {
+        protocols = WINHTTP_FLAG_SECURE_PROTOCOL_TLS1_2;
+        WinHttpSetOption(ses, WINHTTP_OPTION_SECURE_PROTOCOLS, &protocols, sizeof protocols);
+    }
     HINTERNET con = WinHttpConnect(ses, host, uc.nPort, 0);
     HINTERNET req = con ? WinHttpOpenRequest(con, L"GET", path, nullptr, nullptr, nullptr,
                                              uc.nScheme == INTERNET_SCHEME_HTTPS ? WINHTTP_FLAG_SECURE : 0) : nullptr;
     bool ok = false;
-    if (req && WinHttpSendRequest(req, nullptr, 0, nullptr, 0, 0, 0) && WinHttpReceiveResponse(req, nullptr)) {
+    if (!con) fail("couldn't connect");
+    else if (!req) fail("couldn't make the request");
+    else if (!WinHttpSendRequest(req, nullptr, 0, nullptr, 0, 0, 0)) fail("couldn't send the request");
+    else if (!WinHttpReceiveResponse(req, nullptr)) fail("no answer");
+    else {
         DWORD status = 0, sz = sizeof status;
         WinHttpQueryHeaders(req, WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER, nullptr, &status, &sz, nullptr);
         if (status == 200) {
@@ -272,25 +379,48 @@ bool download(const std::wstring& url, const std::wstring& file)
                 ok = true;
                 for (;;) {
                     DWORD got = 0;
-                    if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &got)) { ok = false; break; }
+                    if (!WinHttpReadData(req, buf.data(), (DWORD)buf.size(), &got)) { ok = fail("the download broke off"); break; }
                     if (!got) break;
-                    fwrite(buf.data(), 1, got, f);
+                    if (fwrite(buf.data(), 1, got, f) != got) { ok = fail("couldn't write the file (disk full?)"); break; }
                     total += got;
                     if (total >= next_log) { L("youtube: ... %llu MB", total >> 20); next_log += 20ull << 20; }
-                    if (g_quit) { ok = false; break; }
+                    if (g_quit) { ok = false; why = "the game closed"; break; }
                 }
                 fclose(f);
-                if (ok) ok = MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+                if (ok && !MoveFileExW(tmp.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) ok = fail("couldn't rename the download");
                 if (!ok) DeleteFileW(tmp.c_str());
+            } else {
+                fail("couldn't create the file in the tools folder");
             }
         } else {
-            L("youtube: download failed (HTTP %lu)", status);
+            snprintf(msg, sizeof msg, "HTTP %lu", status);
+            why = msg;
         }
     }
     if (req) WinHttpCloseHandle(req);
     if (con) WinHttpCloseHandle(con);
     WinHttpCloseHandle(ses);
     return ok;
+}
+
+// Downloads url to file: through the PC's proxy settings found automatically, then Windows' saved proxy, then
+// straight (#155: a download that failed at once, with nothing in the log). Each failed way is logged.
+bool download(const std::wstring& url, const std::wstring& file)
+{
+    static const struct { DWORD access; const char* name; } kWays[] = {
+        {WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY, "automatic proxy"},
+        {WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, "Windows' proxy setting"},
+        {WINHTTP_ACCESS_TYPE_NO_PROXY, "no proxy"},
+    };
+    for (const auto& way : kWays) {
+        std::string why;
+        if (download_once(url, file, way.access, why)) return true;
+        if (g_quit) return false;
+        L("youtube: download with %s failed: %s", way.name, why.c_str());
+        if (why.rfind("HTTP ", 0) == 0 || why.find("write") != std::string::npos || why.find("create") != std::string::npos)
+            return false;   // the internet answered, or the disk is the problem: another way won't help
+    }
+    return false;
 }
 
 bool find_file(const std::wstring& dir, const std::wstring& name, std::wstring& found, int depth = 0)
@@ -328,33 +458,168 @@ void remove_tree(const std::wstring& dir)
     RemoveDirectoryW(dir.c_str());
 }
 
-// Downloads a zip and takes one exe out of it (Windows' own tar.exe unpacks zips).
+// Downloads a zip and takes one exe out of it: with Windows' own tar.exe, or, where there is none (Wine and Proton,
+// issue #147) or it fails, with the mod's own zip reader.
 bool fetch_from_zip(const std::wstring& url, const std::wstring& exe, const char* what)
 {
     const std::wstring zip = g_tools + L"\\" + exe + L".zip";
     const std::wstring tmp = g_tools + L"\\unpack-" + exe;
     L("youtube: downloading %s ...", what);
     if (!download(url, zip)) { L("youtube: could not download %s", what); return false; }
-    remove_tree(tmp);
-    CreateDirectoryW(tmp.c_str(), nullptr);
-    wchar_t sys[MAX_PATH];
+    bool ok = false;
+    wchar_t sys[MAX_PATH] = {};
     GetSystemDirectoryW(sys, MAX_PATH);
-    std::string out;
-    DWORD code = 1;
-    run(q(std::wstring(sys) + L"\\tar.exe") + L" -xf " + q(zip) + L" -C " + q(tmp), out, 600000, &code);
-    std::wstring found;
-    bool ok = find_file(tmp, exe, found) &&
-              MoveFileExW(found.c_str(), (g_tools + L"\\" + exe).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
-    remove_tree(tmp);
+    const std::wstring tar = std::wstring(sys) + L"\\tar.exe";
+    if (exists(tar)) {
+        remove_tree(tmp);
+        CreateDirectoryW(tmp.c_str(), nullptr);
+        std::string out;
+        DWORD code = 1;
+        run(q(tar) + L" -xf " + q(zip) + L" -C " + q(tmp), out, 600000, &code);
+        std::wstring found;
+        ok = find_file(tmp, exe, found) &&
+             MoveFileExW(found.c_str(), (g_tools + L"\\" + exe).c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED);
+        remove_tree(tmp);
+    }
+    if (!ok) {
+        std::string err;
+        ok = fm::unzip_file(zip, narrow(exe), g_tools + L"\\" + exe, err);
+        if (!ok) L("youtube: the mod's own unpacking of %s failed: %s", what, err.c_str());
+        else if (!exists(tar)) L("youtube: %s unpacked by the mod (Windows' tar.exe isn't here)", what);
+    }
     DeleteFileW(zip.c_str());
     L(ok ? "youtube: %s ready" : "youtube: could not unpack %s", what);
     return ok;
 }
 
+double file_age_days(const std::wstring& f)
+{
+    WIN32_FILE_ATTRIBUTE_DATA a{};
+    if (!GetFileAttributesExW(f.c_str(), GetFileExInfoStandard, &a)) return 0.0;
+    FILETIME now{};
+    GetSystemTimeAsFileTime(&now);
+    const auto t = [](const FILETIME& x) { return (uint64_t(x.dwHighDateTime) << 32) | x.dwLowDateTime; };
+    const uint64_t n = t(now), m = t(a.ftLastWriteTime);
+    return n > m ? double(n - m) / (10000000.0 * 86400.0) : 0.0;
+}
+
+// yt-dlp's unpacked Windows build (a folder: yt-dlp.exe and _internal) into tools\yt-dlp-win.
+bool fetch_unpacked_ytdlp(bool update)
+{
+    const std::wstring zip = g_tools + L"\\yt-dlp_win.zip";
+    const std::wstring tmp = g_tools + L"\\yt-dlp-win.new";
+    L(update ? "youtube: updating yt-dlp (unpacked build) ..." : "youtube: downloading yt-dlp (unpacked build, for Wine / Proton) ...");
+    if (!download(L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp_win.zip", zip)) {
+        L("youtube: could not download yt-dlp's unpacked build");
+        return false;
+    }
+    remove_tree(tmp);
+    std::string err;
+    bool ok = fm::unzip_all(zip, tmp, err);
+    DeleteFileW(zip.c_str());
+    std::wstring found;
+    if (ok && !find_file(tmp, L"yt-dlp.exe", found)) { ok = false; err = "no yt-dlp.exe in it"; }
+    if (ok) {
+        // Its folder is the one with yt-dlp.exe in it (the zip may have a folder around it).
+        const std::wstring root = found.substr(0, found.find_last_of(L'\\'));
+        remove_tree(ytdlp_dir());
+        ok = MoveFileExW(root.c_str(), ytdlp_dir().c_str(), MOVEFILE_COPY_ALLOWED) != 0;
+        if (!ok) err = "can't move it into place";
+        else if (update) {   // its age counts from now (the files keep the zip's dates)
+            const HANDLE h = CreateFileW(ytdlp_exe().c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+            if (h != INVALID_HANDLE_VALUE) { FILETIME now{}; GetSystemTimeAsFileTime(&now); SetFileTime(h, nullptr, nullptr, &now); CloseHandle(h); }
+        }
+    }
+    remove_tree(tmp);
+    L(ok ? "youtube: yt-dlp ready (unpacked build)" : "youtube: could not unpack yt-dlp's unpacked build: %s", err.c_str());
+    return ok;
+}
+
+// When Windows can't start ffmpeg at all (0xC0000135), trying again for every song only made the game stutter
+// (#147: each failed start under Wine is a short hitch): no ffmpeg starts for a minute after that.
+std::atomic<unsigned long long> g_ffmpeg_pause_until{0};
+void pause_ffmpeg_starts()
+{
+    const unsigned long long until = GetTickCount64() + 60000;
+    if (GetTickCount64() >= g_ffmpeg_pause_until.exchange(until))
+        L("youtube: Windows can't start ffmpeg here; trying again in a minute (not for every song)");
+}
+
+
+// Writes the d2d1.dll stand-in built into this mod (src/wine_shim) next to ffmpeg.exe. True when it's there.
+bool write_d2d1_stand_in()
+{
+    const std::wstring dll = g_tools + L"\\d2d1.dll";
+    HMODULE self = nullptr;
+    GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                       reinterpret_cast<LPCWSTR>(&write_d2d1_stand_in), &self);
+    const HRSRC info = self ? FindResourceW(self, L"WINE_D2D1", MAKEINTRESOURCEW(10)) : nullptr;   // RCDATA
+    const HGLOBAL data = info ? LoadResource(self, info) : nullptr;
+    const void* bytes = data ? LockResource(data) : nullptr;
+    const DWORD size = info ? SizeofResource(self, info) : 0;
+    if (!bytes || !size) return false;
+    const std::wstring tmp = dll + L".new";
+    const HANDLE h = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD wrote = 0;
+    bool ok = WriteFile(h, bytes, size, &wrote, nullptr) && wrote == size;
+    CloseHandle(h);
+    ok = ok && MoveFileExW(tmp.c_str(), dll.c_str(), MOVEFILE_REPLACE_EXISTING);
+    if (!ok) DeleteFileW(tmp.c_str());
+    return ok;
+}
+
+// ffmpeg's exit code for "ffmpeg -version" (0 = it starts), or 0xFFFFFFFF when it couldn't be run.
+DWORD ffmpeg_version_exit()
+{
+    std::string out, err;
+    DWORD code = 0;
+    if (!run(q(g_tools + L"\\ffmpeg.exe") + L" -hide_banner -version", out, 30000, &code, &err)) return 0xFFFFFFFF;
+    return code;
+}
+
+// Under Wine: does ffmpeg.exe start at all? Runners like vodka start the game with WINEDLLOVERRIDES such as
+// d3d11=n, dxgi=n, d3d10core=n, d3dcompiler_47=n: only the DXVK / vkd3d copies in the game folder may load.
+// ffmpeg inherits that (Wine reads it from the Linux environment, which the mod can't change for it), but it runs
+// from the tools folder, where those copies aren't. ffmpeg needs d2d1.dll (only for ARIB TV subtitles, which the
+// mod never uses), and Wine's d2d1 loads d3d10_1 -> d3d10core, dxgi, d3d11 and d3dcompiler_47: so Windows
+// couldn't start ffmpeg at all (0xC0000135, DLL not found), and no song, YouTube or radio stream, had sound (#147).
+// Then the small d2d1.dll stand-in built into this mod goes next to ffmpeg.exe (Wine loads it before its own, and
+// it needs nothing). Once per game start; never on Windows.
+void check_ffmpeg_starts()
+{
+    static bool done = false;
+    if (done || !on_wine()) return;
+    done = true;
+    DWORD code = ffmpeg_version_exit();
+    if (code == 0) return;
+    if (code == 0xC0000135) {
+        wchar_t ov[2048] = {};
+        if (GetEnvironmentVariableW(L"WINEDLLOVERRIDES", ov, 2047))
+            L("youtube: WINEDLLOVERRIDES=%s", narrow(ov).c_str());
+        if (write_d2d1_stand_in()) {
+            code = ffmpeg_version_exit();
+            if (code == 0) {
+                g_ffmpeg_pause_until = 0;
+                L("youtube: ffmpeg couldn't start under this runner's DLL overrides (Wine's d2d1.dll needs the "
+                  "graphics DLLs they lock to the game folder); put the mod's d2d1.dll next to ffmpeg.exe, and "
+                  "ffmpeg starts now");
+                return;
+            }
+        } else {
+            L("youtube: couldn't write the mod's d2d1.dll next to ffmpeg.exe");
+        }
+    }
+    if (code == 0xC0000135) pause_ffmpeg_starts();
+    if (code == 0xFFFFFFFF) L("youtube: couldn't run ffmpeg -version");
+    else L("youtube: ffmpeg doesn't start here (exit code 0x%08lX)", (unsigned long)code);
+}
+
 bool ensure_tools()
 {
     CreateDirectoryW(g_tools.c_str(), nullptr);
-    const bool had_ytdlp = exists(g_tools + L"\\yt-dlp.exe");
+    const bool unpacked = use_unpacked_ytdlp();
+    const bool had_ytdlp = exists(ytdlp_exe());
     bool ok = true;
     if (!had_ytdlp || !exists(g_tools + L"\\deno.exe") || !exists(g_tools + L"\\ffmpeg.exe")) {
         if (!g_cfg.auto_download) {
@@ -364,7 +629,12 @@ bool ensure_tools()
         }
         L("youtube: first use: downloading the tools YouTube needs (about 150 MB, once)");
     }
-    if (!had_ytdlp) {
+    // The unpacked build can't update itself: it is downloaded again when a week old.
+    const bool stale = unpacked && had_ytdlp && g_cfg.auto_update && file_age_days(ytdlp_exe()) >= 7.0;
+    if (unpacked && (!had_ytdlp || stale)) {
+        ok &= fetch_unpacked_ytdlp(stale);
+        if (!ok && stale) ok = true;   // keep the one there
+    } else if (!had_ytdlp) {
         L("youtube: downloading yt-dlp ...");
         ok &= download(L"https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe", g_tools + L"\\yt-dlp.exe");
         L(ok ? "youtube: yt-dlp ready" : "youtube: could not download yt-dlp");
@@ -375,14 +645,16 @@ bool ensure_tools()
     if (ok && !exists(g_tools + L"\\ffmpeg.exe"))
         ok &= fetch_from_zip(L"https://github.com/yt-dlp/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip",
                              L"ffmpeg.exe", "ffmpeg");
-    if (ok && had_ytdlp && g_cfg.auto_update) {
+    if (ok && had_ytdlp && g_cfg.auto_update && !unpacked) {
         std::string out, err;
         DWORD code = 0;
         run(q(g_tools + L"\\yt-dlp.exe") + L" -U", out, 120000, &code, &err);
+        note_ytdlp_error(err);
         if (out.find("Updated yt-dlp") != std::string::npos) L("youtube: yt-dlp updated");
         else if (code != 0)
             L("youtube: yt-dlp couldn't update itself (exit code %lu): %s", (unsigned long)code, tool_error(err).c_str());
     }
+    if (ok) check_ffmpeg_starts();
     return ok;
 }
 
@@ -442,6 +714,7 @@ std::vector<YtTrack> list(const std::string& url, std::string* name = nullptr, b
     Json root;
     JsonParser ps{json.data(), json.data() + json.size()};
     if (json.empty() || !ps.value(root) || root.kind != Json::Obj) {
+        note_ytdlp_error(err);
         const std::string why = tool_error(err);
         L("youtube: couldn't read %s (yt-dlp exit code %lu)%s%s", url.c_str(), (unsigned long)code, why.empty() ? "" : ": ",
           why.c_str());
@@ -635,6 +908,7 @@ void cacher()
               file_size(have) / 1048576.0);
             prune_cache();
         } else {
+            note_ytdlp_error(err);
             const std::string why = tool_error(err);
             L("youtube: couldn't save %s%s (yt-dlp exit code %lu after %.1f s)%s%s", id.c_str(), preload ? " (preload)" : "",
               (unsigned long)code, secs, why.empty() ? "" : ": ", why.c_str());
@@ -881,6 +1155,7 @@ void yt_prefetch(const std::vector<std::string>& ids)
 bool PcmProcess::start(const std::string& input, double start_seconds, bool is_page, bool background, bool live)
 {
     stop();
+    if (GetTickCount64() < g_ffmpeg_pause_until.load()) return false;
     // A job ends yt-dlp, ffmpeg and anything they started together when the song stops.
     HANDLE job = CreateJobObjectW(nullptr, nullptr);
     if (job) {
@@ -919,14 +1194,29 @@ bool PcmProcess::start(const std::string& input, double start_seconds, bool is_p
         cmd += L" -i " + q(widen(input));
     }
     cmd += L" -vn -f s16le -ac 2 -ar 48000 pipe:1";
-    const HANDLE ff = start_hidden(cmd, is_page ? in_rd : nul, out_wr, nul, job,
+    // ffmpeg's error messages go to a temporary file (gone when closed), so a song with no sound can say why.
+    static std::atomic<unsigned> serial{0};
+    const std::wstring err_path = g_tools + L"\\ffmpeg-" + std::to_wstring(GetCurrentProcessId()) + L"-" +
+                                  std::to_wstring(++serial) + L".txt";
+    HANDLE errf = CreateFileW(err_path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                              &sa, CREATE_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+    if (errf == INVALID_HANDLE_VALUE) errf = nullptr;
+    const HANDLE ff = start_hidden(cmd, is_page ? in_rd : nul, out_wr, errf ? errf : nul, job,
                                    background ? IDLE_PRIORITY_CLASS : BELOW_NORMAL_PRIORITY_CLASS);
+    const DWORD start_err = ff ? 0 : GetLastError();
     cleanup();
     if (!ff) {
+        static std::atomic<int> told{0};
+        if (told++ < 3) L("youtube: couldn't start ffmpeg (Windows error %lu)", (unsigned long)start_err);
+        if (errf) CloseHandle(errf);
         if (job) { TerminateJobObject(job, 1); CloseHandle(job); }
         CloseHandle(out_rd);
         return false;
     }
+    if (errf) SetHandleInformation(errf, HANDLE_FLAG_INHERIT, 0);
+    err_ = errf;
+    frames_ = 0;
+    told_ = false;
     job_ = job;
     proc_ = ff;
     pipe_ = out_rd;
@@ -1003,7 +1293,37 @@ size_t PcmProcess::read(int16_t* out, size_t frames)
         got += n;
     }
     if (got) started_ms_ = GetTickCount64();
+    frames_ += got / 4;
+    if (!got && !frames_) tell_no_sound();
     return got / 4;
+}
+
+// The song gave no sound at all: ffmpeg's exit code and its error messages into the log (the first few times).
+void PcmProcess::tell_no_sound()
+{
+    if (told_) return;
+    told_ = true;
+    DWORD code = STILL_ACTIVE;
+    if (proc_) {
+        WaitForSingleObject((HANDLE)proc_, 1000);
+        GetExitCodeProcess((HANDLE)proc_, &code);
+    }
+    if (code == 0xC0000135) pause_ffmpeg_starts();
+    static std::atomic<int> count{0};
+    if (count++ >= 5) return;
+    std::string text;
+    if (err_) {
+        char buf[1024] = {};
+        DWORD n = 0;
+        OVERLAPPED at{};   // from the start of the file, whatever ffmpeg's write position
+        if (ReadFile((HANDLE)err_, buf, sizeof buf - 1, &n, &at) && n) text.assign(buf, n);
+    }
+    for (char& ch : text)
+        if (ch == '\r' || ch == '\n') ch = ' ';
+    while (!text.empty() && text.back() == ' ') text.pop_back();
+    if (code == 0xC0000135 && text.empty()) text = "Windows couldn't start ffmpeg: a DLL it needs is missing";
+    if (code == STILL_ACTIVE) L("youtube: ffmpeg gave no sound%s%s", text.empty() ? "" : ": ", text.c_str());
+    else L("youtube: ffmpeg gave no sound (exit code %lu)%s%s", (unsigned long)code, text.empty() ? "" : ": ", text.c_str());
 }
 
 void PcmProcess::stop()
@@ -1017,6 +1337,7 @@ void PcmProcess::stop()
     }
     if (job_) { CloseHandle((HANDLE)job_); job_ = nullptr; }
     if (pipe_) { CloseHandle((HANDLE)pipe_); pipe_ = nullptr; }
+    if (err_) { CloseHandle((HANDLE)err_); err_ = nullptr; }
 }
 
 } // namespace fm

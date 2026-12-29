@@ -4,6 +4,11 @@
 #include <cassert>
 #include <iostream>
 #include <thread>
+#include "../src/server_music.hpp"
+// Keep the wheel test offline. Neither remote thumbnails nor extra station
+// remapping are needed for these in-memory covers.
+void fm::wheel_set_extra_logo(int,uint64_t) { std::abort(); }
+unsigned long fm::server::http_get(const Get&, std::string*, const std::wstring&) { std::abort(); }
 using Bytes=std::shared_ptr<const std::vector<uint8_t>>;
 using Image=std::shared_ptr<const fm::CoverImage>;
 static Bytes bitmap(int tint){
@@ -54,8 +59,16 @@ int main(){
         assert(t.pinned!=picture);++t.releases;return VISE_OK;
     };
     logo_off_tick(1,false,{});assert(t.pinned==41);
+    logo_cover_mode(0,false);
+    logo_off_tick(.3,false,img,false);assert(t.pinned==41 && !t.changes);
+    logo_cover_mode(1,true);
+    logo_off_tick(.3,false,img,false);assert(t.pinned==41 && !t.changes);
+    logo_cover_mode(1,false);
+    assert(logo_custom_cover_wanted());
     for(int i=0;i<100;i++)logo_off_tick(.3,false,img,false);
     assert(t.pinned==43 && t.changes==1 && t.binds==2 && t.tint==225);
+    logo_cover_mode(2,true);
+    assert(logo_custom_cover_wanted());
     logo_off_tick(.3,false,next,true);
     assert(t.pinned==43 && t.changes==2 && t.tint==150);
     logo_off_tick(.3,false,{},true);assert(t.pinned==41);

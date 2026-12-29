@@ -9,6 +9,63 @@ namespace fm {
 
 using Ms = unsigned long long;
 
+// You drive with the radio off or on another station, and a car or place you pass has Custom on: does Custom's music run
+// for it? The game plays it there, at that car; your own car's radio is not touched. (On foot it always did.)
+struct PassingCustom {
+    bool game_sound = false;      // the music goes through the game, which places it at the other car
+    bool in_vehicle = false;
+    bool own_car = false;         // your car plays Custom: its music runs anyway
+    bool world_mix = false;       // cars and places can pick Custom
+    bool streaming_app = false;   // Spotify, Apple Music, TIDAL: not started and paused for every car that passes
+    bool heard = false;           // the game is reading Custom's sound now
+    bool plays() const { return game_sound && in_vehicle && !own_car && world_mix && !streaming_app && heard; }
+};
+
+// The game picks a station for a radio in the world: may the mod give it Custom (or a station of yours) instead? It
+// depends on whose radio it is, never on which station it is. Traffic, parked cars, shops, bars and clubs: yes.
+struct WorldPick {
+    bool script = false;    // a mission script tunes this radio
+    bool car = false;       // a vehicle's radio (else a shop's, a bar's, a radio standing somewhere)
+    bool yours = false;     // the car you are in, driving or not
+    bool mission = false;   // a mission is running, and a script created this car or took it over
+    bool open_place = false;   // a club, bar or shop whose music a script or the game's data fixes, with place_music=1
+                               // and no mission running: the mod may change that too
+    bool stays() const { return (script && !open_place) || (car && (yours || mission)); }
+};
+
+// You are on foot and the game plays Custom somewhere: is it a place's own radio (a club, a bar, a shop)? Then the game
+// does the distance and the walls, and the music has to run at its full level, whatever the source is. Only your own
+// parked car's radio has other rules (its range, its volume by distance), so it must not be taken for a place.
+struct PlaceMusic {
+    double left = 0.0;    // rides out the moment between two voices of the game
+    bool here = false;
+    struct In {
+        bool allowed = false;     // place_music=1, game sound, wheel mode, places may pick Custom
+        bool on_foot = false;
+        bool indoors = false;
+        bool own_car_near = false;   // your car, left with Custom on, is close enough to hear
+        bool heard = false;       // the game is playing Custom's sound now
+    };
+    bool update(const In& in, double dt)
+    {
+        if (!in.allowed || !in.on_foot || (in.own_car_near && !in.indoors)) { left = 0.0; return here = false; }
+        if (in.heard) left = 3.0;
+        else left -= dt > 0.0 ? dt : 0.0;
+        return here = left > 0.0;
+    }
+};
+
+// A station that plays an app (Spotify, Apple Music, TIDAL, the Media app). The app is one player, yours: other radios
+// can share what it plays while you listen, but they don't start it. Without you, a car given that station is silent.
+struct AppStation {
+    static constexpr Ms kVisit = 4000;   // a short visit to another station doesn't pause the app
+    bool app = false;                    // it plays an app now (false: files, YouTube, streams)
+    bool yours = false;                  // your car's radio is on it, playing
+    bool world_picks() const { return !app || yours; }   // may cars and places be given it
+    // A station of your own that is heard nearby: does its music run? left = how long ago your car's radio was on it.
+    bool runs(bool heard, bool in_vehicle, Ms left) const { return heard && (!app || yours || !in_vehicle || left < kVisit); }
+};
+
 // A station is its index among your own stations; -1 is Custom.
 struct StationControls {
     int cur = -1;        // the station whose engine the controls, song bar and card follow

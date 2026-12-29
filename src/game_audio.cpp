@@ -58,6 +58,9 @@ struct Feed {
     unsigned long long hand_ms = 0;
     std::atomic<float> spotify_gain{1.0f};
     float last_gain = 1.0f;          // the live gain at the end of the last read (under mu)
+    std::atomic<bool> held{false};   // the station is paused (a call, your pause): its voices get nothing
+    PartFinder part;                // the same, for calm and wild parts
+    BeatTracker beat;                // listens to what is written (under mu; at() from any thread)
 };
 Feed g_feeds[kFeeds];
 Feed& feed_of(int f) { return g_feeds[(f >= 0 && f < kFeeds) ? f : 0]; }
@@ -143,6 +146,8 @@ void game_feed_push(const int16_t* in, size_t frames, unsigned rate, float gain,
         const float want = peak > kCeiling ? kCeiling / peak : 1.0f;
         F.lim_gain = want < F.lim_gain ? want : F.lim_gain + (want - F.lim_gain) * kLimRelease;
         for (int c = 0; c < 2; ++c) F.ring[w + c] = std::clamp(out[c] * F.lim_gain, -1.0f, 1.0f);
+        F.beat.sample(F.ring[w], F.ring[w + 1]);
+        F.part.sample(F.ring[w], F.ring[w + 1]);
         ++F.written;
         F.in_pos += step;
     }
@@ -157,6 +162,7 @@ void game_feed_flush(int feed)
     Feed& F = feed_of(feed);
     std::lock_guard<std::mutex> lk(F.mu);
     F.flush_at = F.written;
+    F.beat.restart();
     F.in_rate = 0;   // the next push starts afresh: no interpolation history from the song before
     F.parked = {};
     F.cabin_available = true;
@@ -181,6 +187,7 @@ size_t game_feed_peek(uint64_t* cursor, int16_t* out, size_t max_frames, int fee
         // Back from the parked output: Custom's voices go on where it got to (flush_at was set there).
         F.parked = {};
     }
+    if (F.held.load()) return 0;
     const uint64_t asked = *cursor;
     if (*cursor < F.flush_at) *cursor = F.flush_at;                          // a skip: straight to the new audio
     if (F.written > *cursor + kRing - kRate) *cursor = F.written - kLead;    // fell far behind: catch up
@@ -208,6 +215,18 @@ size_t game_feed_peek(uint64_t* cursor, int16_t* out, size_t max_frames, int fee
     return n;
 }
 
+void game_feed_set_held(bool held, int feed) { feed_of(feed).held = held; }
+
+int game_feed_part(int feed) { return feed_of(feed).part.part(); }
+Beat game_feed_beat(double frame, int feed) { return feed_of(feed).beat.at(frame); }
+
+void game_feed_new_song(int feed)
+{
+    Feed& F = feed_of(feed);
+    std::lock_guard<std::mutex> lk(F.mu);
+    if (F.written - F.flush_at > kRate * 2) F.beat.restart();   // (a skip a moment ago did that already)
+}
+
 void game_feed_set_reader(uint64_t cursor, bool on, int feed)
 {
     Feed& F = feed_of(feed);
@@ -221,6 +240,7 @@ long long game_feed_reader_ahead(uint64_t cursor, int feed, FeedStatus* status)
     std::lock_guard<std::mutex> rl(F.mu);
     if (status) *status = {F.live, F.parked.active, F.parked.returning_ms != 0};
     if (F.parked.active) return 0;   // nothing for Custom's voices while parked
+    if (F.held.load()) return 0;                            // paused: nothing, not the last bit again
     if (cursor < F.flush_at) cursor = F.flush_at;   // a skip: only the new audio counts
     return F.written > cursor ? (long long)(F.written - cursor) : 0;
 }

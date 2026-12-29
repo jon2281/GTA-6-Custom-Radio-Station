@@ -47,9 +47,11 @@ int main(){
     CHECK(first.supported(&host)&&second.supported(&host));
     CHECK(first.defer(radio,route,true)&&second.defer(rewind_settings,route,true));
     CHECK(!count);
-    CHECK(first.register_on_tick()==Result::added);
-    CHECK(second.register_on_tick(false,true)==Result::added);
-    CHECK(second.register_on_tick(false,true)==Result::idle&&count==2);
+    std::string radio_label = "Custom Radio Settings";
+    CHECK(first.register_on_tick(false,radio_label)==Result::added);
+    radio_label.assign(radio_label.size(),'-');
+    CHECK(second.register_on_tick(false,"Rewind Settings")==Result::added);
+    CHECK(second.register_on_tick(false,"Rewind Settings")==Result::idle&&count==2);
     CHECK(label(rows[0])=="Custom Radio Settings"&&label(rows[1])=="Rewind Settings");
     CHECK(rows[0].flags==1&&rows[1].flags==1);
     Entry quit{};quit.label={"Quit Game",9};vise_handle_t q{};
@@ -69,8 +71,8 @@ int main(){
     second.stop();
     veto=true;
     CHECK(second.supported(&host)&&second.defer(rewind_settings,route,true));
-    CHECK(second.register_on_tick(false,true)==Result::failed);
-    CHECK(second.register_on_tick(false,true)==Result::idle);
+    CHECK(second.register_on_tick(false,"Rewind Settings")==Result::failed);
+    CHECK(second.register_on_tick(false,"Rewind Settings")==Result::idle);
     CHECK(first.activate()&&first.finish()&&restored==1);
     second.stop();first.stop();
     CHECK(removed==2);

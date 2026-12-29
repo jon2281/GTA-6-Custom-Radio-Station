@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <cwchar>
 
+#include "server_music.hpp"
+
 namespace fm {
 namespace {
 
@@ -72,6 +74,39 @@ bool decode_memory(IWICImagingFactory* f, const std::vector<uint8_t>& bytes, std
     return decode_frame(f, dec.Get(), out);
 }
 
+// The decoder's first frame, its middle square scaled to side x side (see cover_square_picture for `tall`).
+bool decode_square(IWICImagingFactory* f, IWICBitmapDecoder* dec, int side, float tall, std::vector<uint8_t>& rgba)
+{
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICFormatConverter> plain, conv;
+    ComPtr<IWICBitmapClipper> clip;
+    ComPtr<IWICBitmapScaler> scaler;
+    UINT w = 0, h = 0;
+    if (!dec || side <= 0 || FAILED(dec->GetFrame(0, &frame)) || FAILED(frame->GetSize(&w, &h)) || !w || !h) return false;
+    const int cut = std::max(1, std::min((int)w, (int)((float)h * tall)));
+    const WICRect middle{((int)w - cut) / 2, ((int)h - cut) / 2, cut, cut};
+    rgba.assign((size_t)side * side * 4, 0);
+    // The scaler gives its pixels in an order of its own (blue first), so they are converted after it.
+    return SUCCEEDED(f->CreateBitmapClipper(&clip)) && SUCCEEDED(clip->Initialize(frame.Get(), &middle)) &&
+           SUCCEEDED(f->CreateFormatConverter(&plain)) &&
+           SUCCEEDED(plain->Initialize(clip.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                       WICBitmapPaletteTypeCustom)) &&
+           SUCCEEDED(f->CreateBitmapScaler(&scaler)) &&
+           SUCCEEDED(scaler->Initialize(plain.Get(), (UINT)side, (UINT)side, WICBitmapInterpolationModeFant)) &&
+           SUCCEEDED(f->CreateFormatConverter(&conv)) &&
+           SUCCEEDED(conv->Initialize(scaler.Get(), GUID_WICPixelFormat32bppRGBA, WICBitmapDitherTypeNone, nullptr, 0.0,
+                                      WICBitmapPaletteTypeCustom)) &&
+           SUCCEEDED(conv->CopyPixels(nullptr, (UINT)side * 4, (UINT)rgba.size(), rgba.data()));
+}
+
+bool memory_decoder(IWICImagingFactory* f, const std::vector<uint8_t>& bytes, ComPtr<IWICBitmapDecoder>& dec)
+{
+    ComPtr<IWICStream> stream;
+    return !bytes.empty() && bytes.size() <= kMaxArt && SUCCEEDED(f->CreateStream(&stream)) &&
+           SUCCEEDED(stream->InitializeFromMemory(const_cast<BYTE*>(bytes.data()), (DWORD)bytes.size())) &&
+           SUCCEEDED(f->CreateDecoderFromStream(stream.Get(), nullptr, WICDecodeMetadataCacheOnDemand, &dec));
+}
+
 // The cover picture Explorer shows for the file: its tags' cover art (MP3, FLAC, MP4, …).
 bool shell_picture(const std::wstring& path, std::vector<uint8_t>& bytes)
 {
@@ -120,19 +155,56 @@ bool folder_picture(const std::wstring& file, std::wstring& out)
     return false;
 }
 
+ComPtr<IWICImagingFactory> imaging()
+{
+    ComPtr<IWICImagingFactory> f;
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&f));
+    return f;
+}
+
 } // namespace
+
+bool cover_square_picture(const std::wstring& file, int side, float tall, std::vector<uint8_t>& rgba)
+{
+    const auto f = imaging();
+    ComPtr<IWICBitmapDecoder> dec;
+    return f && SUCCEEDED(f->CreateDecoderFromFilename(file.c_str(), nullptr, GENERIC_READ, WICDecodeMetadataCacheOnDemand, &dec)) &&
+           decode_square(f.Get(), dec.Get(), side, tall, rgba);
+}
+
+bool cover_square(const std::vector<uint8_t>& picture, int side, std::vector<uint8_t>& rgba)
+{
+    const auto f = imaging();
+    ComPtr<IWICBitmapDecoder> dec;
+    return f && memory_decoder(f.Get(), picture, dec) && decode_square(f.Get(), dec.Get(), side, 1.f, rgba);
+}
+
+bool cover_square(const std::wstring& file, int side, bool folder_first, std::vector<uint8_t>& rgba)
+{
+    const auto folder = [&] {
+        std::wstring pic;
+        return folder_picture(file, pic) && cover_square_picture(pic, side, 1.f, rgba);
+    };
+    const auto own = [&] {
+        std::vector<uint8_t> bytes;
+        return shell_picture(file, bytes) && cover_square(bytes, side, rgba);
+    };
+    return folder_first ? folder() || own() : own() || folder();
+}
 
 void CoverArt::start(LogFn log)
 {
     stop();
     log_ = log;
     quit_ = false;
+    quitting_ = false;
     thread_ = std::thread([this] { worker(); });
 }
 
 void CoverArt::stop()
 {
     if (!thread_.joinable()) return;
+    quitting_ = true;
     {
         std::lock_guard<std::mutex> lk(mu_);
         quit_ = true;
@@ -146,6 +218,47 @@ void CoverArt::stop()
     image_.reset();
     done_key_.clear();
     mem_.clear();
+}
+
+// A YouTube song's picture: its video's thumbnail (480 x 360, the picture between bars of 45), kept in cache\covers as
+// the cover library keeps it, and cut to its middle square. Downloaded once. (A song saved from YouTube has no picture
+// of its own: the card and the wheel showed none, #171.)
+bool CoverArt::youtube_picture(const std::string& id, std::shared_ptr<const CoverImage>& out)
+{
+    if (id.empty() || id.size() > 16 ||
+        id.find_first_not_of("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_") != std::string::npos)
+        return false;
+    const std::wstring file = covers_dir_ + L"\\" + std::wstring(id.begin(), id.end()) + L".jpg";
+    if (GetFileAttributesW(file.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        static unsigned long long offline_until = 0;   // no answer: not asked again for a while
+        if (GetTickCount64() < offline_until) return false;
+        server::Get get;
+        get.url = "https://i.ytimg.com/vi/" + id + "/hqdefault.jpg";
+        get.receive_ms = 8000;
+        get.quit = &quitting_;
+        std::string body;
+        const unsigned long status = server::http_get(get, &body);
+        if (!status) offline_until = GetTickCount64() + 30000;
+        if (status != 200 || body.empty()) return false;
+        const size_t cut = covers_dir_.find_last_of(L"\\");
+        if (cut != std::wstring::npos) CreateDirectoryW(covers_dir_.substr(0, cut).c_str(), nullptr);
+        CreateDirectoryW(covers_dir_.c_str(), nullptr);
+        const std::wstring part = file + L".part";
+        bool written = false;
+        if (FILE* f = _wfopen(part.c_str(), L"wb")) {
+            written = fwrite(body.data(), 1, body.size(), f) == body.size();
+            written = fclose(f) == 0 && written;
+        }
+        if (!written || !MoveFileExW(part.c_str(), file.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+            DeleteFileW(part.c_str());
+            return false;
+        }
+    }
+    auto img = std::make_shared<CoverImage>();
+    if (!cover_square_picture(file, kMaxSide, 0.75f, img->rgba)) return false;
+    img->w = img->h = kMaxSide;
+    out = std::move(img);
+    return true;
 }
 
 bool CoverArt::load(const Request& r, std::shared_ptr<const CoverImage>& out)
@@ -165,6 +278,7 @@ bool CoverArt::load(const Request& r, std::shared_ptr<const CoverImage>& out)
                     if (shell_picture(r.file, bytes)) ok = decode_memory(f.Get(), bytes, out);
                 }
             }
+            if (!ok && !r.youtube.empty() && !covers_dir_.empty()) ok = youtube_picture(r.youtube, out);
             if (!ok && !r.fallback.empty()) ok = decode_file(f.Get(), r.fallback, out);   // the station's own logo
         }
     }
@@ -215,21 +329,24 @@ void CoverArt::worker()
 
 std::shared_ptr<const CoverImage> CoverArt::tick(const std::string& key, const std::wstring& file,
                                                  const std::shared_ptr<const std::vector<uint8_t>>& art,
-                                                 const std::string& what, const std::wstring& fallback)
+                                                 const std::string& what, const std::wstring& fallback, bool* done,
+                                                 const std::string& youtube)
 {
+    if (done) *done = false;
     if (key.empty()) return {};
     std::shared_ptr<const CoverImage> img;
     {
         std::lock_guard<std::mutex> lk(mu_);
         if (key != want_key_ || want_.art!=art) {
             want_key_ = key;
-            want_ = Request{key, file, art, what, fallback};
+            want_ = Request{key, file, art, what, fallback, youtube};
             image_.reset();
             done_key_.clear();
             pending_ = true;
             cv_.notify_one();
         }
         if (done_key_ == key) img = image_;   // null = loaded, the song has none
+        if (done) *done = done_key_ == key;
     }
     return img;
 }

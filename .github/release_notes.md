@@ -1,6 +1,111 @@
 GTA6 Custom Radio adds your own **Custom** station to GTA VI's radio wheel (PC, game version 1.0.2.1, VISE).
 Play your own music (MP3, FLAC, WAV, OGG, MP4 / M4A / AAC, WMA), YouTube / YouTube Music playlists, SoundCloud links, your Plex or Subsonic server, Spotify, Apple Music or TIDAL on it.
 
+### New in 2.1.0
+
+**VISE 1.2, Simplified Chinese, station logos from your songs, and fixes.** Built for VISE 1.2.0, the newest.
+
+**New**
+
+- **Built for VISE 1.2.0.** Setup recognizes VISE 1.1.0 and 1.2.0, and the installer installs 1.2.0. Issue #167, requested by Dai666-me; thanks to timorjay (PR #168).
+- **Custom Radio Settings on VISE 1.2.** The settings open as their own page in the game's Settings again, right below Settings, instead of the older panel in the pause menu.
+- **Simplified Chinese** (Wheel & appearance, `language`): menus, HUD cards and notifications in Chinese, with Microsoft YaHei for the text. **Automatic** follows your Windows display language. Thanks to zloreye (PR #157).
+- **Station logos from your songs.** A station folder without a `logo.png` uses the cover art of its first song that has one (kept as `logo-from-songs.jpg`), and a YouTube station uses its first song's picture. So stations made from the old GTA radio stations get their logos by themselves. Issue #171, requested by aidingetjes-create.
+
+**Fixes**
+
+- **Music in clubs, shops and other places stopped and came back as another station.** Each speaker or interior now keeps the station it was given for the whole session. Issue #166, reported by Azzhoe.
+- **Double-tapping Y on foot started the parked car's Spotify speaker on the first tap.** It waits for the second tap now. Thanks to timorjay (PR #162), for issue #156 reported by grayvoices.
+- **YouTube's tools didn't download on some PCs, with nothing in radio.log.** The download now tries the automatic proxy, Windows' proxy setting and no proxy, uses TLS 1.2 / 1.3, and radio.log names the step and the Windows error if it still fails. Issue #155, reported by wuachinani.
+- **YouTube on Linux / Proton: songs stayed silent because ffmpeg couldn't start** on runners that tell Wine to use only the game's own graphics DLLs. The mod gives ffmpeg what it needs to start, and radio.log now shows why a song gives no sound. Issue #147, reported by Error-Cezar.
+
+**Updating:** Close the game and run this release's installer (just `Install-GTA6-Custom-Radio.cmd` is enough: it downloads the newest version). Choose **[1] Install / Update**, then **[2] Custom Radio only** at the VISE prompt if you already have VISE 1.2.0. Your music, settings and links stay in place. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.1.0/README.md#install-or-update)
+
+<details>
+<summary>Previous release (2.0.4)</summary>
+
+### New in 2.0.4
+
+**Hotfix for YouTube on Linux / Proton.** Built for VISE 0.9.10, the newest.
+
+**Fixes**
+
+- **YouTube links still failed under Wine / Proton** with "Security validation failure: unexpected name of application's home directory". yt-dlp's usual exe can't unpack itself there, so on Linux the mod now downloads yt-dlp's ready-unpacked Windows build instead, and renews it every week. Issue #147, reported by Error-Cezar.
+
+**Updating:** Close the game and run this release's installer (just `Install-GTA6-Custom-Radio.cmd` is enough: it downloads the newest version). Choose **[1] Install / Update**, then **[2] Custom Radio only** at the VISE prompt if you already have VISE 0.9.10. Your music, settings and links stay in place. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.0.4/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (2.0.3)</summary>
+
+### New in 2.0.3
+
+**Song covers on the wheel, clubs that play your music, and fixes.** Built for VISE 0.9.10, the newest.
+
+**New**
+
+- **Song cover on the wheel** (Wheel & appearance, `wheel_cover`). A station shows the cover of the song playing on it as its picture on the radio wheel, and keeps the cover of its last song. Stations without a logo of their own (Custom with the CUSTOM artwork) do this by default; choose **Every station** for stations with a `logo.png` too, or **Off**. Needs VISE 0.9 or newer. Issue #145, requested by alxnzr.
+- **Clubs, bars and shops can play Custom** (`place_music`, on by default, with the Genre filter on Any taste). Places with one fixed station, such as N1NEN1NE, follow the same chance as other places and keep their own music during missions. Inside, your music plays at a full, steady level with every source. Thanks to THRAGGimpactFRAME (PR #146).
+- **Club lights and dancers react to your music** (`club_lights`, on by default). The light show follows your song's calm and wild parts, and dancers get its beat. Thanks to THRAGGimpactFRAME (PR #146).
+- **Spotify waits after speech** (`speech_hold_ms`, 3000): it comes back up 3 s after your character's last words, so the volume doesn't jump with every line. Thanks to THRAGGimpactFRAME (PR #146).
+- **radio.log names your exact VISE**, its plugins and their versions, the mod's version and the runner, so problems with VISE are easier to find.
+
+**Fixes**
+
+- **YouTube on Linux / Proton.** The tools YouTube needs couldn't be unpacked ("could not unpack deno"), so links never worked. The mod now unpacks them itself. Fixes issue #147, reported by Error-Cezar.
+- **Spotify stayed silent when you came back to Custom after a few minutes.** It plays again within about a second. Thanks to gcardoso93 (PR #149).
+- **Passing cars started your Spotify app, or went silent.** Cars and places only get a station that plays an app (Spotify, Apple Music, TIDAL, the Media app) while your own radio is playing it. Thanks to gcardoso93 (PR #150).
+- **The installer stopped on vodka** with "Installation stopped before replacing the loader" when an earlier VISE had left its loader behind. It now lets VISE repair it. Fixes issue #143, reported by SimLolzz.
+- **The installer stopped with "The network path was not found"** when a network drive (such as a NAS) was off. It now only searches this PC's own drives.
+
+**Updating:** Close the game and run this release's installer (just `Install-GTA6-Custom-Radio.cmd` is enough: it downloads the newest version). Choose **[1] Install / Update**, then **[2] Custom Radio only** at the VISE prompt if you already have VISE 0.9.10. Your music, settings and links stay in place. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.0.3/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (2.0.2)</summary>
+
+### New in 2.0.2
+
+**Fixes and one new setting.** Built for VISE 0.9.8, the newest.
+
+**New**
+
+- **Pause on phone calls** (Playback tab, `pause_on_calls`). On by default, as before. Turn it off to keep Custom and your stations playing through calls. Issue #139, requested by RyanLukeGabrinao.
+
+**Fixes**
+
+- **Custom cut in and out during the Thrillbilly Mud Club race.** With the Genre filter on Any taste, the race's own station kept getting swapped for Custom. Your car, a mission's cars and radios the game tunes on purpose now keep the game's station; traffic, shops and clubs still get Custom as before. Fixes issue #132, reported by no-motive, with a log from Azzhoe. Thanks to gcardoso93 (PRs #134 and #137).
+- **Thrillbilly Mud Club Radio showed Custom's logo in that race.** Custom now has a logo of its own. Thanks to gcardoso93 (PR #134, issue #132).
+- **Cars and places playing Custom were silent while you drove** and all started at once when you got out. They now play while you drive. Thanks to gcardoso93 (PR #135).
+- **YouTube playlists loaded no songs on Traditional Chinese Windows** (and some other languages, such as Hebrew and Norwegian). Fixes issue #138, reported by brucg70437.
+- **No cover art on the song card while walking.** It now shows on foot too, not only in a car. Fixes issue #142, reported by Azzhoe.
+
+**Updating:** Close the game and run this release's installer (just `Install-GTA6-Custom-Radio.cmd` is enough: it downloads the newest version). Choose **[1] Install / Update**, then **[2] Custom Radio only** at the VISE prompt if you already have VISE 0.9.8. Your music, settings and links stay in place. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.0.2/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (2.0.1)</summary>
+
+### New in 2.0.1
+
+**Hotfix for 2.0.0.** Built for VISE 0.9.5.
+
+**Fixes**
+
+- **Music stopped for good after a phone call.** When the game kept its call screen around after a call ended, the mod went on thinking you were on the phone and held every station: no music, or a second of sound and then silence. A call now counts only while your phone is in use.
+- **Music cut in and out during a phone call.** A paused station now gives the game no music at all, instead of replaying the last moment of the song each time the game restarted its playback.
+- **Short cut-outs while driving.** The station in your car keeps running through the game's short gaps instead of stopping and starting again. If the music still cuts out, `radio.log` now says why, so please send it along with your report.
+
+**Updating:** Close the game and run this release's installer (just `Install-GTA6-Custom-Radio.cmd` is enough: it downloads the newest version). Choose **[1] Install / Update**, then **[2] Custom Radio only** at the VISE prompt if you already have VISE 0.9.5. Your music, settings and links stay in place. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.0.1/README.md#install-or-update)
+
+</details>
+
+<details>
+<summary>Previous release (2.0.0)</summary>
+
 ### New in 2.0.0
 
 **Real game stations, as many as you like.** Built for VISE 0.9.5, the newest, and still runs on VISE 0.4.0 and newer.
@@ -28,6 +133,8 @@ Play your own music (MP3, FLAC, WAV, OGG, MP4 / M4A / AAC, WMA), YouTube / YouTu
 - **Media players like Helium** are found, recorded and follow the game's volume.
 
 **Updating:** Close the game and run this release's installer (just `Install-GTA6-Custom-Radio.cmd` is enough: it downloads the newest version). Choose **[1] Install / Update**. If you already have **VISE 0.4.0 or newer**, choose **[2] Custom Radio only** at the VISE prompt, or **[1]** to update VISE to 0.9.5 too. Your music, settings and links stay in place; new settings are added with their defaults. Multiple stations and ad breaks are off until you turn them on. [Installation guide](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.0.0/README.md#install-or-update)
+
+</details>
 
 <details>
 <summary>Previous release (1.9.3)</summary>

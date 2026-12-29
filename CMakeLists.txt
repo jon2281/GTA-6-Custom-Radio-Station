@@ -5,11 +5,14 @@ project(Gta6CustomRadio LANGUAGES C CXX RC)
 set(VISE_ROOT "" CACHE PATH "Path to a VISE repository checkout")
 find_package(VISE 0.1 CONFIG QUIET)
 if(NOT TARGET vise::sdk_cpp)
-    if(NOT EXISTS "${VISE_ROOT}/sdk/include/vise_game.hpp")
+    if(NOT EXISTS "${VISE_ROOT}/sdk/include/vise_game.hpp" OR
+       NOT EXISTS "${VISE_ROOT}/core/include/vise/game_ui.hpp")
         message(FATAL_ERROR "VISE SDK not found. Pass -DCMAKE_PREFIX_PATH=<sdk-install> or -DVISE_ROOT=<VISE checkout>.")
     endif()
     add_library(vise_sdk_local INTERFACE)
-    target_include_directories(vise_sdk_local INTERFACE "${VISE_ROOT}/sdk/include")
+    # The installed SDK includes vise/game_ui.hpp. In a checkout it lives in core.
+    target_include_directories(vise_sdk_local INTERFACE
+        "${VISE_ROOT}/sdk/include" "${VISE_ROOT}/core/include")
     target_compile_features(vise_sdk_local INTERFACE cxx_std_20)
     add_library(vise::sdk_cpp ALIAS vise_sdk_local)
 endif()
@@ -33,6 +36,7 @@ set_target_properties(radio_native PROPERTIES IMPORTED_LOCATION "${native_lib}")
 add_dependencies(radio_native radio_native_build)
 target_link_libraries(radio_native INTERFACE ws2_32 userenv bcrypt ntdll advapi32 synchronization)
 
+
 # MinHook v1.3.4, pinned x64 sources (license in third_party/minhook).
 add_library(radio_pause_reader STATIC third_party/minhook/src/buffer.c
     third_party/minhook/src/hook.c third_party/minhook/src/trampoline.c third_party/minhook/src/hde/hde64.c)
@@ -46,12 +50,29 @@ if(MSVC)
     target_compile_definitions(gta6fm_decoders PRIVATE _CRT_SECURE_NO_WARNINGS)
 endif()
 
-add_library(gta6-custom-radio MODULE src/menu_ui.cpp src/menu_settings.cpp src/plugin.cpp src/menu_pause_row.cpp src/custom_logo.cpp src/logo_off.cpp src/radio_engine.cpp src/tags.cpp src/wheel_probe.cpp src/wheel_inject.cpp src/text_hook.cpp src/meta_hook.cpp src/song_hook.cpp src/overlay.cpp src/radio_volume_hook.cpp src/radio_objects.cpp src/game_audio.cpp src/real_station.cpp src/ds_pad.cpp src/spotify_capture.cpp src/youtube.cpp src/plex.cpp src/server_music.cpp src/subsonic.cpp src/spotify.cpp src/apple_music.cpp src/apple_uia.cpp src/world_mix.cpp src/loudness.cpp src/level.cpp src/mf_audio.cpp src/shell_tags.cpp src/lyrics.cpp src/cover_art.cpp)
+add_library(gta6-custom-radio MODULE src/i18n.cpp src/menu_ui.cpp src/menu_settings.cpp src/plugin.cpp src/menu_pause_row.cpp src/custom_logo.cpp src/logo_off.cpp src/radio_engine.cpp src/tags.cpp src/wheel_probe.cpp src/wheel_inject.cpp src/text_hook.cpp src/meta_hook.cpp src/song_hook.cpp src/overlay.cpp src/radio_volume_hook.cpp src/radio_objects.cpp src/game_audio.cpp src/real_station.cpp src/ds_pad.cpp src/spotify_capture.cpp src/youtube.cpp src/plex.cpp src/server_music.cpp src/subsonic.cpp src/spotify.cpp src/apple_music.cpp src/apple_uia.cpp src/world_mix.cpp src/loudness.cpp src/level.cpp src/mf_audio.cpp src/shell_tags.cpp src/lyrics.cpp src/cover_art.cpp src/unzip.cpp)
 target_sources(gta6-custom-radio PRIVATE src/vice_home_resource.cpp src/web_player.cpp)
+# d2d1.dll stand-in for ffmpeg under Wine runners that lock the graphics DLLs to the game folder (see
+# src/wine_shim/d2d1.c). Built here, carried inside the ASI, written next to ffmpeg.exe only when ffmpeg can't start.
+add_library(gta6cr_wine_d2d1 SHARED src/wine_shim/d2d1.c)
+# "$<0:>" keeps the output in this one folder for every configuration (no Release\ under it).
+set_target_properties(gta6cr_wine_d2d1 PROPERTIES
+    OUTPUT_NAME "d2d1"
+    RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/wine_shim$<0:>"
+    LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/wine_shim$<0:>"
+    ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/wine_shim$<0:>")
+if(MSVC)
+    target_compile_options(gta6cr_wine_d2d1 PRIVATE /GS- /O1)
+    target_link_options(gta6cr_wine_d2d1 PRIVATE /NODEFAULTLIB /ENTRY:StandInMain)
+endif()
+set(GTA6CR_WINE_D2D1 "${CMAKE_CURRENT_BINARY_DIR}/wine_shim/d2d1.dll")
+
 # Ship the station artwork inside the ASI, never over a user's logo.png.
 configure_file(src/custom_logo.rc.in custom_logo.rc @ONLY)
 target_sources(gta6-custom-radio PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/custom_logo.rc")
-target_link_libraries(gta6-custom-radio PRIVATE vise::sdk_cpp radio_native radio_pause_reader gta6fm_decoders winmm winhttp bcrypt normaliz ole32 gdi32 user32 windowsapp windowscodecs oleaut32 d3d11 dxgi mfplat mfreadwrite mfuuid propsys shell32)
+add_dependencies(gta6-custom-radio gta6cr_wine_d2d1)
+set_source_files_properties("${CMAKE_CURRENT_BINARY_DIR}/custom_logo.rc" PROPERTIES OBJECT_DEPENDS "${GTA6CR_WINE_D2D1}")
+target_link_libraries(gta6-custom-radio PRIVATE vise::sdk_cpp radio_native radio_pause_reader gta6fm_decoders winmm winhttp bcrypt normaliz ole32 gdi32 user32 windowsapp windowscodecs oleaut32 version d3d11 dxgi mfplat mfreadwrite mfuuid propsys shell32)
 target_compile_features(gta6-custom-radio PRIVATE cxx_std_20)
 target_compile_definitions(gta6-custom-radio PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 # Dev test builds (not releases): CR_DEV_BUILD, for test-only options (none at the moment).

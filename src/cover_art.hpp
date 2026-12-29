@@ -6,6 +6,8 @@
 // The game tick only hands over the song and asks for its picture; it never waits on a read.
 #pragma once
 
+#include <atomic>
+
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -35,7 +37,11 @@ public:
     // for a song that has none.
     std::shared_ptr<const CoverImage> tick(const std::string& key, const std::wstring& file,
                                             const std::shared_ptr<const std::vector<uint8_t>>& art,
-                                            const std::string& what = {}, const std::wstring& fallback = {});
+                                            const std::string& what = {}, const std::wstring& fallback = {},
+                                            bool* done = nullptr,    // done: the load finished (null = no picture)
+                                            const std::string& youtube = {});   // a YouTube song's id: its thumbnail
+    // Where YouTube thumbnails are kept (plugins\gta6-custom-radio\cache\covers, shared with the cover library).
+    void set_covers_dir(const std::wstring& dir) { covers_dir_ = dir; }
 
 private:
     struct Request {
@@ -44,9 +50,13 @@ private:
         std::shared_ptr<const std::vector<uint8_t>> art;
         std::string what;   // the song, for the log
         std::wstring fallback;   // a picture for a song that has none (the station's own logo), or empty
+        std::string youtube;     // a YouTube song's id: the video's thumbnail when the file has no picture
     };
+    std::wstring covers_dir_;
+    std::atomic<bool> quitting_{false};
     void worker();
     bool load(const Request& r, std::shared_ptr<const CoverImage>& out);
+    bool youtube_picture(const std::string& id, std::shared_ptr<const CoverImage>& out);
 
     LogFn log_ = nullptr;
     std::thread thread_;
@@ -63,5 +73,14 @@ private:
     };
     std::unordered_map<std::string,Cached> mem_;
 };
+
+// A cover as a square of side x side pixels (RGBA, rows top to bottom), cut from the middle of its picture. False: there
+// is none. The calling thread must have COM initialized, and waits for the read.
+// Of a song's file: the picture in its own tags, else the one in its folder (cover.jpg, folder.png, ...);
+// folder_first: the other way round.
+bool cover_square(const std::wstring& file, int side, bool folder_first, std::vector<uint8_t>& rgba);
+bool cover_square(const std::vector<uint8_t>& picture, int side, std::vector<uint8_t>& rgba);
+// Of a picture file. tall: how much of its height the picture itself fills, the rest being bars above and below it.
+bool cover_square_picture(const std::wstring& file, int side, float tall, std::vector<uint8_t>& rgba);
 
 } // namespace fm

@@ -1,5 +1,6 @@
 // Native pause entry and Settings host. Only game UI callbacks cross this bridge.
 #include "menu_pause_row.hpp"
+#include "i18n.hpp"
 #include "menu_native.hpp"
 #include "text_hook.hpp"
 #include "wheel_probe.hpp"
@@ -28,6 +29,7 @@ struct Event { unsigned kind,row; int value; unsigned token; };
 static_assert(sizeof(Wire)==64 && sizeof(Event)==16);
 extern "C" {
     bool cr_publish(const Wire*,size_t);
+    void cr_set_ui_labels(const char*,const char*,const char*);
     bool cr_install(uintptr_t,bool,bool);
     void cr_request_settings();
     void cr_request_rewind(bool enabled,bool keyboard);
@@ -139,6 +141,32 @@ extern "C" uintptr_t cr_vise_route(const unsigned char* entry) noexcept {
     via_vise=route!=0;
     return route;
 }
+// VISE 1.2 hooks the same three Settings functions as the radio (its native Settings Pages). Is the jump at `at`
+// VISE's own: an E9 / EB / FF 25 jump (or a short chain of them, a hook library's relay) that ends inside
+// vise_core.dll? Then the radio hooks in front of it: VISE's detours pass the call on untouched unless one of its own
+// pages is being opened, and the radio's do the same for theirs.
+extern "C" bool cr_vise_owns(uintptr_t at) noexcept {
+    const HMODULE core=GetModuleHandleW(L"vise_core.dll");
+    if(!core)return false;
+    const auto lo=reinterpret_cast<uintptr_t>(core);
+    uintptr_t hi=0;
+    __try{
+        const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(core);
+        const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(core)+dos->e_lfanew);
+        hi=lo+nt->OptionalHeader.SizeOfImage;
+        for(int hop=0;hop<4 && at;++hop){
+            if(at>=lo && at<hi)return hop>0;   // reached VISE through at least one jump
+            const auto* b=reinterpret_cast<const uint8_t*>(at);
+            if(b[0]==0xE9)at=at+5+uintptr_t(intptr_t(*reinterpret_cast<const int32_t*>(b+1)));
+            else if(b[0]==0xEB)at=at+2+uintptr_t(intptr_t(int8_t(b[1])));
+            else if(b[0]==0xFF && b[1]==0x25)at=*reinterpret_cast<const uintptr_t*>(at+6+uintptr_t(intptr_t(*reinterpret_cast<const int32_t*>(b+2))));
+            else return false;
+        }
+        return at>=lo && at<hi;
+    }__except(EXCEPTION_EXECUTE_HANDLER){
+        return false;
+    }
+}
 // Only the prevalidated native Settings callbacks are registered.
 // Defer activation until all of them and the sidebar are ready.
 extern "C" uintptr_t cr_prepare(uintptr_t target,uintptr_t hook,const uint8_t* entry,size_t entry_len){
@@ -216,6 +244,12 @@ void install(LogFn log,const menu::Actions& actions,const vise_host_api_v1* host
     auto game=find_game_base();
     if(!game){log("native radio: game UI unavailable");return;}
     report=log;
+    {
+        const std::string radio_label = i18n::tr("sidebar.radio_settings", "Custom Radio Settings");
+        const std::string screen_title = i18n::tr("screen.title", "CUSTOM RADIO SETTINGS");
+        const std::string exit_label = i18n::tr("sidebar.exit_game", "Exit Game");
+        cr_set_ui_labels(radio_label.c_str(), screen_title.c_str(), exit_label.c_str());
+    }
     menu::NativePane model;
     model.open(actions);
     if(!publish(model))return;
@@ -286,7 +320,8 @@ bool service(menu::NativePane& model,const menu::Actions& actions,bool paused,bo
     if(was_paused && !paused)cr_cancel_sidebar_return();
     was_paused=paused;
     // service() runs on the game's script tick. Legacy hosts have no pending row.
-    const auto result=official.register_on_tick();
+    const std::string radio_label = i18n::tr("sidebar.radio_settings", "Custom Radio Settings");
+    const auto result=official.register_on_tick(false, radio_label);
     if(result==api15::PausePage::Result::failed){
         cr_log("VISE pause registration failed on first tick; using the pause-only compatibility panel.");
         shutdown();
@@ -295,10 +330,11 @@ bool service(menu::NativePane& model,const menu::Actions& actions,bool paused,bo
     }
     if(result==api15::PausePage::Result::added){
         cr_log("Custom Radio Settings registered via VISE pause_menu API on first script tick");
-        const auto rewind=rewind_page.register_on_tick(false,true);
+        const auto rewind=rewind_page.register_on_tick(false,i18n::tr("sidebar.rewind","Rewind Settings"));
         if(rewind==api15::PausePage::Result::added)cr_log("Rewind Settings registered via VISE pause_menu API after radio");
         if(rewind==api15::PausePage::Result::failed)cr_log("Rewind Settings unavailable; leaving radio and Quit Game unchanged");
-        const auto extra=exit_page.register_on_tick(true);
+        const std::string exit_label = i18n::tr("sidebar.exit_game", "Exit Game");
+        const auto extra=exit_page.register_on_tick(true, exit_label);
         cr_set_exit_sidebar(extra==api15::PausePage::Result::added);
         if(extra==api15::PausePage::Result::added) cr_log("Exit Game registered with confirmation and focus check");
         if(extra==api15::PausePage::Result::failed) cr_log("Exit Game available in Advanced only");

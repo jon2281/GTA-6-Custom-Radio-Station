@@ -28,10 +28,13 @@
 #include "real_station.hpp"
 #include "game_audio.hpp"
 #include "live_reserve.hpp"
+#include "world_mix.hpp"
+#include "beat_gate.hpp"
 #include "wheel_inject.hpp"
 #include "wheel_probe.hpp"
 
 #include <windows.h>
+#include <intrin.h>
 #include <MinHook.h>
 
 #include <atomic>
@@ -56,6 +59,9 @@ constexpr uintptr_t kIdRefRva = 0x4DD3330;        // (hooked)
 constexpr uintptr_t kRefRecRva = 0x4DD3390;       // (hooked)
 constexpr uintptr_t kIdRecRva = 0x4E7E150;        // (hooked)
 constexpr uintptr_t kBagCheckRva = 0xD6AEB0;      // the pick's category check (station, track) (hooked)
+constexpr uintptr_t kBeatRva = 0x4AEFE0;          // the beat of a track player (player, float* seconds to the next beat,
+                                                  // float* bpm, int* beat of the bar) -> bool: known (hooked for club_lights)
+constexpr uint8_t kBeatBytes[12] = {0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x28,0x48,0x89,0xCB};
 constexpr uintptr_t kStoreRva = 0x4DDB100;        // record store i
 constexpr uintptr_t kAllocRva = 0x4F97130;        // the game's allocator (size) -> 16-byte aligned memory
 
@@ -671,7 +677,20 @@ struct Voice {
     std::atomic<uint32_t> total{0};      // the song's length (samples, both channels): the voice would end there
     std::atomic<bool> filling{true};     // waiting for a cushion of music before it plays (start, skip, ran low)
     std::atomic<int> feed{0};            // the music buffer it plays (game_audio: its station's)
+    std::atomic<DWORD> born{0};          // when the game handed it to us (for the log when it ends)
+    std::atomic<DWORD> fill_since{0};    // when it last started waiting for music (0: playing)
+    std::atomic<bool> said_wait{false};
+    std::atomic<double> heard_base{0.0}; // the buffer frame you hear = this + the clock (clock_frames)
+    std::atomic<bool> heard_set{false};
 };
+// The clock in frames of 48 kHz.
+double clock_frames()
+{
+    static const double k = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return 48000.0 / double(f.QuadPart); }();
+    LARGE_INTEGER c;
+    QueryPerformanceCounter(&c);
+    return double(c.QuadPart) * k;
+}
 // The buffer each station plays (the second station plays Custom's until it has music).
 std::atomic<int> g_station_feed[kStations] = {};
 Voice g_voices[32];
@@ -697,7 +716,22 @@ Voice* voice_by_dec(uint64_t dec)
 
 uint64_t __fastcall my_dtor(void* dec, void* a2, void* a3, void* a4)
 {
-    if (Voice* v = voice_by_dec(u(dec))) { v->dec = 0; v->voice = nullptr; }
+    if (Voice* v = voice_by_dec(u(dec))) {
+        // Why music cuts out: whether the game ended the voice while it was playing or while it waited for music.
+        static int logs = 0;
+        if (logs++ < 40) {
+            const DWORD now = GetTickCount(), fs = v->fill_since.load();
+            uint32_t ac = 0;
+            if (uint8_t* vv = static_cast<uint8_t*>(v->voice.load())) rd(vv + 0xAC, &ac, 4);
+            const long long ready = v->cursor_set.load() ? game_feed_reader_ahead(v->cursor.load(), v->feed.load()) : -1;
+            g_log("native radio: a voice of station buffer %d ended after %.1f s (%s; position %u of %u; %.2f s of music ready)",
+                  v->feed.load(), (now - v->born.load()) / 1000.0, v->filling.load() ? "waiting for music" : "playing",
+                  ac, v->total.load(), ready / 48000.0);
+            if (fs && v->filling.load()) g_log("native radio: ... it had waited %.1f s for music", (now - fs) / 1000.0);
+        }
+        v->dec = 0;
+        v->voice = nullptr;
+    }
     return reinterpret_cast<Fn4>(g_orig_dtor)(dec, a2, a3, a4);
 }
 
@@ -727,6 +761,14 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
     int32_t fill = 0;
     memcpy(&fill, reinterpret_cast<uint8_t*>(uintptr_t(arr)) + 8, 4);
     if (fill < g_pump_minfill.load()) g_pump_minfill = fill;
+    if (t->cursor_set.load() && !t->filling.load()) {
+        // What you hear now: where this voice has read to, less what still waits in the game's own buffer.
+        const double base = double(t->cursor.load()) - double(fill / 4) - clock_frames();
+        const double was = t->heard_base.load();
+        const bool near_it = t->heard_set.load() && base - was < 4800.0 && was - base < 4800.0;
+        t->heard_base = near_it ? was + 0.1 * (base - was) : base;   // (the buffer empties in steps: smoothed)
+        t->heard_set = true;
+    }
     int32_t space = (int32_t(cap) - fill - 0x400) & ~3;
     if (space <= 0) return 0;
     thread_local int16_t buf[0x5A00 / 2];
@@ -751,10 +793,22 @@ uint64_t __fastcall my_pump(void* dec, void*, void*, void*)
         allow = plan.frames;
     } else {
         if (t->filling.load()) {
-            if (ready < kCushion) { g_fill_pumps.fetch_add(1); return 0; }
+            if (!t->fill_since.load()) t->fill_since = GetTickCount();
+            if (ready < kCushion) {
+                g_fill_pumps.fetch_add(1);
+                static int logs = 0;
+                if (!t->said_wait.load() && GetTickCount() - t->fill_since.load() > 2000 && logs++ < 30) {
+                    t->said_wait = true;
+                    g_log("native radio: a voice of station buffer %d has waited 2 s for music (%.2f s ready)", feed, ready / 48000.0);
+                }
+                return 0;   // building the cushion first
+            }
             t->filling = false;
+            t->fill_since = 0;
+            t->said_wait = false;
         } else if (low && ready <= kFloor) {
-            t->filling = true;
+            t->filling = true;   // ran out: one short quiet moment to build the cushion again, instead of many tiny gaps
+            t->fill_since = GetTickCount();
             g_refills.fetch_add(1);
             return 0;
         }
@@ -794,6 +848,10 @@ void take_voice(uint8_t* v, uint64_t dec, uint32_t flags)
     t.total = 0;
     t.filling = true;
     t.feed = station >= 0 ? g_station_feed[station].load() : 0;
+    t.born = GetTickCount();
+    t.fill_since = 0;
+    t.said_wait = false;
+    t.heard_set = false;
     uint32_t hs[6] = {};   // the slot's song header: [blocks][block size][1][name][samples][rate]
     const uint64_t hdr = rq(slot + 0xD0);
     if (hdr && rd(reinterpret_cast<void*>(uintptr_t(hdr)), hs, sizeof hs) && hs[4] > 96000u * 120) t.total = hs[4];
@@ -822,6 +880,136 @@ uint64_t __fastcall d_voice(void* voice, void* a2, void* a3, void* a4)
     return r;
 }
 
+// ---- the beat for the game's lights and dancers -----------------------------------------
+// The game asks a track player for its beat and answers from marks stored with the song. A song of yours has none, so
+// its answer comes from the beat finder (beat_track.hpp), at the moment of the music you hear.
+using BeatFn = uint64_t(__fastcall*)(void* player, float* next, float* bpm, int* beat);
+BeatFn o_beat = nullptr;
+std::atomic<bool> g_beat_on{false};
+void say_tempo(int s, const Beat& b)
+{
+    static std::atomic<float> s_bpm{0.f};
+    static std::atomic<int> s_logs{0};
+    const float was = s_bpm.load(std::memory_order_relaxed);
+    if (b.ok && (was <= 0.f || b.bpm > was * 1.03f || b.bpm < was * 0.97f) && s_logs.fetch_add(1) < 60) {
+        s_bpm = b.bpm;
+        g_log("club lights: %s: %.1f beats per minute", kStationName[s], b.bpm);
+    }
+}
+
+// The beat of a station of yours, at the moment of the music you hear.
+Beat beat_now(int s)
+{
+    const int feed = g_station_feed[s].load();
+    const Voice* v = nullptr;
+    const DWORD now = GetTickCount();
+    for (const Voice& t : g_voices)   // the station's voice that played last
+        if (t.dec.load() && t.feed.load() == feed && t.heard_set.load() && !t.filling.load() && now - t.last_pump.load() < 500 &&
+            (!v || int32_t(t.born.load() - v->born.load()) > 0)) v = &t;
+    if (!v) return Beat{};
+    // Where you are in the music is corrected a little all the time. A step back at a beat would make it beat twice.
+    static std::atomic<double> s_last[kStations] = {};
+    double at = v->heard_base.load() + clock_frames();
+    const double last = s_last[s].load(std::memory_order_relaxed);
+    if (at < last && last - at < 9600.0) at = last;
+    else s_last[s].store(at, std::memory_order_relaxed);
+    return game_feed_beat(at, feed);
+}
+
+uint64_t __fastcall d_beat(void* player, float* next, float* bpm, int* beat)
+{
+    const int s = g_beat_on.load(std::memory_order_relaxed) ? station_of_player(static_cast<uint8_t*>(player)) : -1;
+    if (s < 0) return o_beat(player, next, bpm, beat);
+    const Beat b = beat_now(s);
+    say_tempo(s, b);
+    if (!b.ok) return 0;   // as for a song without marks
+    *next = b.next;
+    *bpm = b.bpm;
+    *beat = b.bar;
+    return 1;
+}
+
+// Dancers also read the player's own fields (beat_gate.hpp): tempo, seconds to the next beat, beat of the bar. The game
+// fills them from the song's marks (game+245B240). Your station still has those of the song it was copied from, which
+// would make people dance to that song. So for your stations the fields are filled here, after the player's update of
+// each frame (it always runs: it also takes a song from loading to playing). For the game's songs without marks the tempo is cleared: one left from the song before would count as yours.
+constexpr uintptr_t kUpdateRva = 0x126F60;
+constexpr uint8_t kUpdateBytes[13] = {0x41,0x57,0x41,0x56,0x56,0x57,0x53,0x48,0x83,0xEC,0x30,0xC5,0xF9};
+constexpr uintptr_t kBeatGateRva = 0x4AF040;
+using UpdateFn = uint64_t(__fastcall*)(void* player);
+UpdateFn o_update = nullptr;
+uint64_t __fastcall d_update(void* player)
+{
+    const uint64_t r = o_update(player);   // (the caller still uses the player afterwards, whatever this says)
+    uint8_t* p = static_cast<uint8_t*>(player);
+    uint32_t state = 0, marks = 0;
+    if (!g_beat_on.load(std::memory_order_relaxed) || rq(p) != u(g_base + kPlayerVtRva) || !rd(p + 0x94, &state, 4) ||
+        state != 2 || !rd(p + 0xCC, &marks, 4)) return r;
+    const int s = station_of_player(p);
+    if (s < 0) {
+        if (!marks) memset(p + 0x360, 0, 4);
+        return r;
+    }
+    const Beat b = beat_now(s);
+    const float tempo = b.ok ? b.bpm : 0.f;
+    if (b.ok) {
+        memcpy(p + 0x364, &b.next, 4);
+        memcpy(p + 0x36C, &b.bar, 4);
+    }
+    memcpy(p + 0x360, &tempo, 4);
+    return r;
+}
+
+// The game's songs are divided into parts: {from ms, to ms, type}. A club's lights choose their show, and dancers their
+// moves, by the type of the part that plays. Your station still has the parts of the song it was copied from, at places
+// that mean nothing for your music, so the lights stayed in the show they had (after one of the DJ's songs: a wild one).
+// For your stations the type comes from your music instead (song_part.hpp).
+//   +0x317510  part* part_now(player)            +0x1775B50  int energy(player, ms): 0, 1, 2 for the types 1, 2, 3
+//   +0x8DC370  part* part_from(player, type)     the next part of a type; only asked for the end (5) and "no beat" (6)
+struct Part { int32_t from, to; uint32_t type; };
+constexpr Part kParts[4] = {{0, 0x7FFFFFFF, 1}, {1, 0x7FFFFFFF, 1}, {2, 0x7FFFFFFF, 2}, {3, 0x7FFFFFFF, 3}};
+constexpr uintptr_t kPartRva = 0x317510, kEnergyRva = 0x1775B50, kPartFromRva = 0x8DC370;
+constexpr uint8_t kPartBytes[11] = {0x56,0x48,0x83,0xEC,0x20,0x48,0x8B,0x01,0x48,0x89,0xCE};
+constexpr uint8_t kEnergyBytes[14] = {0x56,0x57,0x48,0x83,0xEC,0x28,0x89,0xD6,0x8B,0x51,0x54,0x83,0xFA,0x05};
+constexpr uint8_t kPartFromBytes[9] = {0x56,0x57,0x48,0x83,0xEC,0x28,0x48,0x8B,0x01};
+const Part* (__fastcall* o_part)(void*) = nullptr;
+int (__fastcall* o_energy)(void*, int) = nullptr;
+const Part* (__fastcall* o_part_from)(void*, int) = nullptr;
+// The part of your music for a player of one of your stations; 0: one of the game's songs.
+int part_of(void* player)
+{
+    if (!player || !g_beat_on.load(std::memory_order_relaxed)) return 0;
+    const int s = station_of_player(static_cast<uint8_t*>(player));
+    return s < 0 ? 0 : std::clamp(game_feed_part(g_station_feed[s].load()), 1, 3);
+}
+const Part* __fastcall d_part(void* player)
+{
+    const int t = part_of(player);
+    return t ? &kParts[t] : o_part(player);
+}
+int __fastcall d_energy(void* player, int ms)
+{
+    const int t = part_of(player);
+    return t ? t - 1 : o_energy(player, ms);
+}
+const Part* __fastcall d_part_from(void* player, int type)
+{
+    return part_of(player) ? nullptr : o_part_from(player, type);   // (your music never "ends" or lacks a beat)
+}
+template <size_t N> bool as_expected(uintptr_t rva, const uint8_t (&bytes)[N])
+{
+    uint8_t b[N];
+    return rd(g_base + rva, b, N) && memcmp(b, bytes, N) == 0;
+}
+bool hook(uintptr_t rva, void* detour, void** orig, const char* name);
+bool hook_parts()
+{
+    if (!as_expected(kPartRva, kPartBytes) || !as_expected(kEnergyRva, kEnergyBytes) ||
+        !as_expected(kPartFromRva, kPartFromBytes)) return false;
+    return hook(kPartRva, (void*)&d_part, (void**)&o_part, "part of a song") &&
+           hook(kEnergyRva, (void*)&d_energy, (void**)&o_energy, "energy of a song") &&
+           hook(kPartFromRva, (void*)&d_part_from, (void**)&o_part_from, "next part of a song");
+}
 bool decoder_init()
 {
     const uint8_t* vt = g_base + kXApuDecVtRva;
@@ -883,6 +1071,13 @@ void reader_thread()
                   in_rate > 0 ? (taken_rate - in_rate) * 100.0 / in_rate : 0.0, cushion / 48000.0, g_refills.exchange(0),
                   g_fill_pumps.exchange(0), g_pump_minfill.exchange(0x7FFFFFFF), g_pump_short.exchange(0),
                   g_pump_low.exchange(0));
+            if (g_beat_on.load()) {
+                static const char* const kPartName[4] = {"?", "calm", "normal", "wild"};
+                const Beat b = game_feed_beat(double(game_feed_written()) - 24000.0);
+                char tempo[32] = "no beat found";
+                if (b.ok) snprintf(tempo, sizeof tempo, "%.1f beats per minute", b.bpm);
+                g_log("club lights: your music now: %s, a %s part", tempo, kPartName[std::clamp(game_feed_part(), 0, 3)]);
+            }
         }
     }
 }
@@ -958,6 +1153,7 @@ std::atomic<bool> g_gave_up{false};
 bool real_station_gave_up() { return g_gave_up.load(); }
 
 void real_station_set_many(bool many) { g_many.store(many); }
+void real_station_set_beat(bool on) { g_beat_on.store(on, std::memory_order_relaxed); }
 void real_station_set_tuned(int station) { g_tuned.store(station, std::memory_order_relaxed); }
 
 void real_station_set_feed(int station, int feed)
@@ -1008,6 +1204,20 @@ bool real_station_install(LogFn L)
         L("native radio: Custom plays The Vault's song with your music instead");
         g_step = 2;
     }
+    uint8_t beat[sizeof kBeatBytes];
+    if (!rd(g_base + kBeatRva, beat, sizeof beat) || memcmp(beat, kBeatBytes, sizeof beat) != 0)
+        L("club lights: the game's beat is not where expected; lights don't follow your music");
+    else if (hook(kBeatRva, (void*)&d_beat, (void**)&o_beat, "beat"))
+        L("club lights: ready (the game's lights and dancers can follow the beat of your music)");
+    uint8_t update[sizeof kUpdateBytes], gate[sizeof kBeatGateGame];
+    if (o_beat && rd(g_base + kUpdateRva, update, sizeof update) && memcmp(update, kUpdateBytes, sizeof update) == 0 &&
+        rd(g_base + kBeatGateRva, gate, sizeof gate) && beat_gate_matches(gate) &&
+        hook(kUpdateRva, (void*)&d_update, (void**)&o_update, "track update") &&
+        replace_game_leaf(g_base + kBeatGateRva, kBeatGateCode, sizeof kBeatGateCode))
+        L("club lights: dancers ready");
+    else L("club lights: the game's dance checks are not as expected; people may not dance to your music");
+    if (o_beat && hook_parts()) L("club lights: calm and wild parts ready");
+    else L("club lights: the game's song parts are not as expected; lights may keep one show");
     std::thread(reader_thread).detach();
     g_gave_up = false;
     g_enabled = true;

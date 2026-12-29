@@ -190,7 +190,81 @@ int run(unsigned sessions, unsigned first, Bug bug, bool tell) {
 }
 }
 
+// Custom at cars and places you drive past: every combination, against the rule in words.
+bool passing_ok() {
+    for (int m = 0; m < 64; ++m) {
+        const auto on = [m](int bit) { return (m >> bit & 1) != 0; };
+        const fm::PassingCustom p{on(0), on(1), on(2), on(3), on(4), on(5)};
+        bool want = true;
+        if (!p.game_sound || !p.heard) want = false;   // nothing in the game plays Custom
+        if (!p.in_vehicle) want = false;               // on foot: the rule there decides
+        if (p.own_car) want = false;                   // your own radio on Custom runs it already
+        if (!p.world_mix) want = false;                // cars and places don't pick Custom
+        if (p.streaming_app) want = false;             // an app isn't started for a car that passes
+        if (p.plays() != want) { std::printf("FAIL: passing cars, case %d\n", m); return false; }
+    }
+    return fm::PassingCustom{true, true, false, true, false, true}.plays();
+}
+
+// Which of the game's picks world mix may replace: every combination, against the rule in words.
+bool world_pick_ok() {
+    for (int m = 0; m < 32; ++m) {
+        const auto on = [m](int bit) { return (m >> bit & 1) != 0; };
+        const fm::WorldPick p{on(0), on(1), on(2), on(3), on(4)};
+        bool want = false;
+        if (p.script && !p.open_place) want = true;   // what a mission asks for is what plays (a club outside one: yours)
+        if (p.car && p.yours) want = true;        // your car's radio is yours
+        if (p.car && p.mission) want = true;      // a mission's car keeps its station
+        if (p.stays() != want) { std::printf("FAIL: world picks, case %d\n", m); return false; }
+    }
+    return !fm::WorldPick{false, true, false, false}.stays() && !fm::WorldPick{}.stays();   // traffic, places
+}
+
+// Stations that play an app: every combination, against the rule in words.
+bool app_station_ok() {
+    for (int m = 0; m < 32; ++m) {
+        const auto on = [m](int bit) { return (m >> bit & 1) != 0; };
+        const fm::AppStation a{on(0), on(1)};
+        const bool heard = on(2), in_vehicle = on(3);
+        const Ms left = on(4) ? 60000 : 1000;
+        bool runs = heard;                                                   // nothing plays it: it stops
+        if (a.app && in_vehicle && !a.yours && left == 60000) runs = false;  // a passing car doesn't start the app
+        const bool picks = a.app ? a.yours : true;
+        if (a.runs(heard, in_vehicle, left) != runs || a.world_picks() != picks) {
+            std::printf("FAIL: app stations, case %d\n", m);
+            return false;
+        }
+    }
+    return true;
+}
+
+// Music for a club or shop you stand in: it must run without a break, and never for your own parked car alone.
+bool place_ok() {
+    using In = fm::PlaceMusic::In;
+    for (int m = 0; m < 32; ++m) {
+        const auto on = [m](int bit) { return (m >> bit & 1) != 0; };
+        const In in{on(0), on(1), on(2), on(3), on(4)};
+        const bool want = in.allowed && in.on_foot && in.heard && (in.indoors || !in.own_car_near);
+        fm::PlaceMusic p;
+        if (p.update(in, 0.016) != want) { std::printf("FAIL: place music, case %d\n", m); return false; }
+    }
+    fm::PlaceMusic p;
+    const In club{true, true, true, false, true}, gap{true, true, true, false, false};
+    // The game ends a voice and starts the next: a gap of 2 s must not stop the music.
+    p.update(club, 0.016);
+    for (int i = 0; i < 120; ++i) if (!p.update(gap, 1.0 / 60)) { std::puts("FAIL: place music stops in a short gap"); return false; }
+    for (int i = 0; i < 120; ++i) p.update(gap, 1.0 / 60);
+    if (p.here) { std::puts("FAIL: place music goes on after the place went quiet"); return false; }
+    // Into your car, or out to your parked car: the place's rule ends at once.
+    p.update(club, 0.016);
+    if (p.update({true, false, false, false, true}, 0.016)) { std::puts("FAIL: place music in your car"); return false; }
+    p.update(club, 0.016);
+    if (p.update({true, true, false, true, true}, 0.016)) { std::puts("FAIL: your parked car taken for a place"); return false; }
+    return true;
+}
+
 int main(int argc, char** argv) {
+    if (!passing_ok() || !world_pick_ok() || !app_station_ok() || !place_ok()) return 1;
     if (argc > 2) return run(1, unsigned(std::atoi(argv[2])), Bug::none, true) != 0;
     const unsigned n = argc > 1 ? unsigned(std::atoi(argv[1])) : 3000;
     if (const int bad = run(n, 1, Bug::none, true)) {

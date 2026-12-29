@@ -16,7 +16,7 @@ try {
         $code.Substring($pos + $marker.Length), [ref]$tokens, [ref]$errors)
     if ($errors) { throw $errors[0] }
     foreach ($name in 'Copy-ModFiles','Get-InstalledModVersion','Get-VersionText','New-WorkDir','Find-ModPayload','Get-RadioLayout','Test-RadioLayout','Install-Mod','Get-ViseState','Select-ViseMode','Set-LarpMnk',
-            'Invoke-Install','Invoke-Uninstall','Repair-ViseLoader','Remove-KeroseneLeftovers','Resolve-RunnerDir','Get-RunnerExesInDir') {
+            'Invoke-Install','Invoke-Uninstall','Repair-ViseLoader','Test-ViseLoader','Get-ExeFilesSafe','Test-LocalFolder','Remove-KeroseneLeftovers','Resolve-RunnerDir','Get-RunnerExesInDir') {
         $fn = $ast.Find({ param($node)
             $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq $name
         }, $false)
@@ -104,7 +104,8 @@ try {
             if ((Get-Content -LiteralPath "$userDir\$f" -Raw) -cne "keep $f") { throw "Upgrade replaced $f" }
         }
         foreach ($f in 'gta6-custom-radio.asi','gta6-custom-radio\radio-menu-theme\heading.ttf',
-                       'gta6-custom-radio\radio-menu-theme\prompts\xbox-a.png','gta6-custom-radio\fonts\Barlow-SemiBold.ttf') {
+                       'gta6-custom-radio\radio-menu-theme\prompts\xbox-a.png','gta6-custom-radio\fonts\Barlow-SemiBold.ttf',
+                       'gta6-custom-radio\lang\zh-CN.ini') {
             if ((Get-FileHash -LiteralPath "$bin\plugins\$f").Hash -ne (Get-FileHash -LiteralPath "$package\plugins\$f").Hash) {
                 throw "Missing or outdated file after upgrade: $f"
             }
@@ -203,7 +204,8 @@ try {
         function Set-LarpMnk($dir) { throw 'Unexpected input configuration change' }
         function Get-LatestRelease { throw 'Unexpected release lookup' }
         # Keeping a tested loader should not produce a compatibility warning.
-        foreach ($pair in '0.4.0:1.1','0.5.0:1.5') {
+        # VISE 1.1.0 and 1.2.0 ship "abi": "1.1" in vise-bundle.json. Their SDKs report 1.10 and 1.11.
+        foreach ($pair in '0.4.0:1.1','0.5.0:1.5','1.1.0:1.1','1.1.0:1.10','1.2.0:1.1','1.2.0:1.11') {
             $version,$abi = $pair.Split(':')
             $state = [pscustomobject]@{ Complete=$true; Version=$version; Abi=[version]$abi }
             $warnings.Clear()
@@ -216,7 +218,12 @@ try {
         if ((Select-ViseMode $state -SkipVise) -ne 'keep' -or !($warnings -like '*0.5.1*may not work*')) {
             throw 'Untested VISE version should still warn'
         }
-        Write-Output 'PASS VISE installer warnings: 0.4.0, 0.5.0 and unknown patch'
+        $warnings.Clear()
+        $state = [pscustomobject]@{ Complete=$true; Version='1.1.0'; Abi=[version]'1.0' }
+        if ((Select-ViseMode $state -SkipVise) -ne 'keep' -or !($warnings -like '*ABI 1.0*')) {
+            throw 'Recognizing VISE 1.1.0 must not hide an incompatible ABI'
+        }
+        Write-Output 'PASS VISE installer warnings: 0.4.0, 0.5.0, 1.1.0, 1.2.0, unknown patch and incompatible ABI'
         $answers.Enqueue('x')
         $answers.Enqueue('0')
         if ((Invoke-Install $bin) -eq 0 -or (Test-Path "$bin\plugins\$DATA_NAME.asi")) { throw 'Cancel wrote files' }
@@ -383,6 +390,21 @@ try {
     if ((Test-RadioLayout (Get-RadioLayout $nerr.FullName)) -or (Get-Content "$nerr\xinput1_4.dll") -ne 'existing loader') {
         throw 'Unattended install risked replacing the loader'
     }
+    # VISE's own loader left without the rest of VISE (a runner update kept it and its backup, #143): VISE repairs it.
+    $left=New-Item -ItemType Directory -Path "$root\Leftover\bin" -Force
+    Set-Content "$left\xinput1_4.dll" 'MZ vise_xinput_proxy_marker'
+    Set-Content "$left\xinput1_4.dll.pre-vise.bak" 'the runner''s own loader'
+    if (!(Test-ViseLoader "$left\xinput1_4.dll") -or (Test-ViseLoader "$nerr\xinput1_4.dll")) { throw 'VISE loader not told apart' }
+    if (!(Test-RadioLayout (Get-RadioLayout $left.FullName))) { throw 'Stopped on VISE''s own leftover loader' }
+    # The runner search finds .exe files a few folders down and keeps going past folders it can't read (#143 follow-up).
+    $tree=New-Item -ItemType Directory -Path "$root\Search\a\b" -Force
+    Set-Content "$tree\vodka.exe" 'x'
+    New-Item -ItemType Directory -Path "$root\Search\a\b\c\d\e\f" -Force | Out-Null
+    Set-Content "$root\Search\a\b\c\d\e\f\deep.exe" 'x'
+    $found=@(Get-ExeFilesSafe "$root\Search" 5 | ForEach-Object { $_.Name })
+    if ($found -notcontains 'vodka.exe' -or $found -contains 'deep.exe') { throw "Runner search: $($found -join ',')" }
+    if (@(Get-ExeFilesSafe "$root\NotThere" 5).Count -ne 0) { throw 'Runner search on a missing folder' }
+    if (!(Test-LocalFolder "$root\Search") -or (Test-LocalFolder '\\nas\share') -or (Test-LocalFolder "$root\NotThere")) { throw 'Local folder check' }
     $line = ($code -split '\r?\n' | Where-Object { $_ -match '^\$LARP_EXES\s*=' } | Select-Object -First 1)
     $LARP_EXES = [regex]::Matches($line, "'([^']+\.exe)'") | ForEach-Object { $_.Groups[1].Value }
     $Interactive = $false

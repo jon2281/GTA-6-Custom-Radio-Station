@@ -6,10 +6,15 @@ target_compile_features(gta6cr_tests PRIVATE cxx_std_20)
 target_compile_definitions(gta6cr_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX _CRT_SECURE_NO_WARNINGS)
 target_link_libraries(gta6cr_tests PRIVATE mfplat mfreadwrite mfuuid ole32 propsys shell32)
 
-add_executable(gta6cr_menu_tests menu_test.cpp ../src/menu_settings.cpp ../src/menu_ui.cpp)
+add_executable(gta6cr_menu_tests menu_test.cpp ../src/i18n.cpp ../src/menu_settings.cpp ../src/menu_ui.cpp)
 target_compile_features(gta6cr_menu_tests PRIVATE cxx_std_20)
 target_compile_options(gta6cr_menu_tests PRIVATE /utf-8)
 target_compile_definitions(gta6cr_menu_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
+
+add_executable(gta6cr_i18n_tests i18n_test.cpp ../src/i18n.cpp ../src/menu_settings.cpp ../src/menu_ui.cpp)
+target_compile_features(gta6cr_i18n_tests PRIVATE cxx_std_20)
+target_compile_options(gta6cr_i18n_tests PRIVATE /utf-8)
+target_compile_definitions(gta6cr_i18n_tests PRIVATE WIN32_LEAN_AND_MEAN NOMINMAX)
 
 add_executable(gta6cr_switch_raster menu_switch_raster_test.cpp)
 target_compile_features(gta6cr_switch_raster PRIVATE cxx_std_20)
@@ -25,6 +30,12 @@ target_link_libraries(gta6cr_menu_persistence PRIVATE user32 gdi32 ole32 windows
 add_executable(gta6cr_station_controls station_controls_test.cpp)
 target_compile_features(gta6cr_station_controls PRIVATE cxx_std_20)
 target_compile_options(gta6cr_station_controls PRIVATE /utf-8 /W4)
+
+# The beat of your music (club lights), against made-up music whose beat is known.
+add_executable(gta6cr_beat_track beat_track_test.cpp)
+target_compile_features(gta6cr_beat_track PRIVATE cxx_std_20)
+target_compile_options(gta6cr_beat_track PRIVATE /utf-8 /W4)
+target_compile_definitions(gta6cr_beat_track PRIVATE NOMINMAX _CRT_SECURE_NO_WARNINGS)
 
 # The Subsonic client and what it shares with Plex, against a server in the test itself (127.0.0.1 only).
 add_executable(gta6cr_subsonic_tests subsonic_test.cpp ../src/subsonic.cpp ../src/plex.cpp ../src/server_music.cpp)

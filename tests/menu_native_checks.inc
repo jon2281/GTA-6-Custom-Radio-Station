@@ -300,7 +300,7 @@ static int check_native_radio(bool stations_only=false){
         REQUIRE(help.find("Saves automatically.")==std::string::npos);
     }
     REQUIRE(!field("pad_scrub_hold") && ix("pad_scrub_hold")==n.items().size());
-    REQUIRE(expected==111 && hidden==30);
+    REQUIRE(expected==116 && hidden==32);
     for (auto id:{"dj_enabled","dj_voice","dj_voice_percent","dj_spacing_seconds","dj_local_updates",
                   "dj_local_minutes","dj_news_minutes","dj_youtube_web"}){
         const auto r=row(id);

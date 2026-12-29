@@ -24,6 +24,7 @@ Own-player settings apply only when the mod plays audio itself. When game audio 
 | `repeat_count` | Settings | `1` | How many more times the song plays when you repeat it (hold `pad_wheel_hold_repeat`: R3 by default, X / Square with a controller preset; or press `key_repeat`, `[` with the keyboard preset). `0` repeats it until you repeat again or change the song. Works on local music, YouTube, Plex, and Spotify / Apple Music / TIDAL (the mod takes the app back to the start of the song just before it ends). |
 | `radio_clock` | Settings | `1` | Keeps track libraries moving while tuned away or out of range. It does not advance Spotify or live streams, or run while paused. |
 | `pause_when_unfocused` | Settings | `0` | Pauses Custom when you switch to another app. The radio settings window still counts as part of the game. |
+| `pause_on_calls` | Settings | `1` | Pauses Custom and your stations during phone calls. `0` keeps them playing. Spotify through the game lowers to `spotify_call_volume` either way. |
 | `level_songs` | Settings | `1` | Evens out local, YouTube, Plex and Subsonic track loudness. Uses ReplayGain when present; otherwise the mod measures loudness in the background. Starts with the next track. |
 | `mode` | INI only | `wheel` | Choose Custom on the wheel, by shortcut, or when Radio Off is selected. `wheel` adds a station to the wheel; `hotkey` requires assigning a toggle shortcut first; `radio_off` plays Custom when you select Radio Off. |
 | `game_sound` | INI only | `1` | Custom is a station of the game itself (its speakers and effects) instead of the mod's own player. Requires wheel mode and game version 1.0.2.1; otherwise the mod's own player is used. |
@@ -40,7 +41,7 @@ With Spotify desktop in wheel mode, open **Playback & volume**. For a powered ra
 * **Keep Spotify near parked car** lets you leave music playing outside. Double-tap Y or Triangle as you get out. Disable **Require two taps to keep music** for a single tap. Turn off **Keep Spotify near parked car** to stop on exit.
 * Adjust **Parked car range** (35 m by default), **Parked car volume** and **Closed-door volume cut**. **Parked radio timer** counts up to 3600 seconds after exit. Zero disables the timer. Walking out of range stops playback earlier, pausing freezes the countdown and re-entering cancels it.
 * **Spotify on vehicle entry** is off by default. **Remember pause between cars** keeps a manual pause. **Volume by car** remembers the level for a vehicle during the session.
-* Set the volume retained during dialogue, calls and cutscenes, then adjust the fade, hold and recovery times. Conversation signals can include nearby voices. These settings cannot identify the intended listener with certainty.
+* Set the volume retained during dialogue, calls and cutscenes, then adjust the fade, hold and recovery times. After your character speaks, Spotify stays quiet for at least `speech_hold_ms` (radio.ini only, `3000` ms). Conversation signals can include nearby voices. These settings cannot identify the intended listener with certainty.
 
 An optional **Exit Game** pause entry requires `exit_game_menu=1` in radio.ini and a restart. It asks for confirmation. Leave the key unset to keep the standard pause menu.
 
@@ -58,9 +59,12 @@ Each station's own settings (name, volume, shuffle, position, group, world radio
 
 | Key | Where | Default | What it does |
 | --- | --- | --- | --- |
-| `world_genre` | Settings | `any` | Choose which world radios are allowed to pick Custom. **Any taste** uses the chance slider; **Off** prevents world radios from choosing Custom; **Specific genre** uses the game's taste matching. Fixed stations are not replaced by the chance slider. Requires game audio. Affects the next time a car or location chooses a station, not radios already playing. |
+| `world_genre` | Settings | `any` | Choose which world radios are allowed to pick Custom. **Any taste** uses the chance slider; **Off** prevents world radios from choosing Custom; **Specific genre** uses the game's taste matching. Clubs and shops with one fixed station follow `place_music`. Requires game audio. Affects the next time a car or location chooses a station, not radios already playing. |
 | `world_share` | Settings | `10` | Chance an eligible world radio picks Custom in Any taste mode. This is a percentage of eligible picks, not a percentage of all nearby vehicles. Affects the next time a car or location chooses a station, not radios already playing. |
 | `car_share` / `place_share` | radio.ini only | Unset | With Any taste: separate chances (0-100) for cars and for places (shops, bars, clubs). Unset = `world_share`. |
+| `place_music` | Settings | `1` | With Any taste: clubs, bars and shops that have one fixed station can play Custom too, by the same chance. Never during a mission. A place changes when you come back to it. |
+| `place_keep` | radio.ini only | Empty | Stations that stay in places all the same: their codes from the `places:` lines in `radio.log`, separated by commas. |
+| `club_lights` | Settings | `1` | Club lights and dancers react to your songs: the light show follows calm and wild parts, dancers also get the beat. Needs game audio. |
 | `play_outside_car` | INI only | `1` | Keeps Custom audible after you exit the car in own-player mode. The car radio must stay on and tuned to Custom. |
 | `outside_range` | Settings | `35` | Controls how far music carries from your parked car. Range: 5-100 m. |
 | `outside_volume` | Settings | `0.7` | Sets the level just outside your car before distance and door adjustments. |
@@ -74,6 +78,7 @@ Each station's own settings (name, volume, shuffle, position, group, world radio
 
 | Key | Where | Default | What it does |
 | --- | --- | --- | --- |
+| `language` | Settings (restart) | `auto` | Interface language for menus, HUD cards and notifications: `auto` (follow Windows UI language; Traditional Chinese falls back to `zh-CN`), `en` (English), `zh-CN` (Simplified Chinese), or any pack code placed in `lang\<code>.ini`. Missing keys fall back to English. When `station_name` is the default `Custom`, Chinese mode displays `自定义电台`. |
 | `station_name` | Settings | `Custom` | Changes the name of Custom on the radio wheel. Requires the mod's custom station text. Reopen the radio wheel to see the new name. |
 | `custom_text` | INI only | `1` | Gives Custom its own name and song text on the radio wheel. `0` never touches the game's text, for translation mods that hook it too. |
 | `logo_hook` | INI only | `0` | Only for a VISE that can't show pictures on the wheel: `1` puts your logo in through the game's file reads, the way 1.9.1 did. That can freeze loading on newer runners (Larp City 1.3.1, vodka 1.8). |
@@ -111,6 +116,7 @@ Each station's own settings (name, volume, shuffle, position, group, world radio
 | `lyrics_offset_ms` | INI only | `0` | Moves the line earlier (negative) or later (positive), in milliseconds, for players that report their position late. |
 | `lyrics_max_chars` | INI only | `90` | Longest lyric line in characters, with an ellipsis when cut; 0 = no limit. |
 | `cover_art` | Settings | `1` | Shows the cover picture of the song playing on Custom in the Now Playing card. Local songs: a `cover.jpg` / `folder.png` next to the song, or the cover in the file's own tags. Streaming apps: the picture the player shows in Windows' media controls. Needs VISE 0.6+ for the overlay; older hosts draw the card without a picture. |
+| `wheel_cover` | Settings | `1` | Shows the cover of the song playing on a station as that station's picture on the radio wheel, with VISE 0.9 or newer. `1`: stations without a logo of their own (Custom with the CUSTOM artwork). `2`: every station. `0`: off. Each station keeps the cover of its last song. |
 | `show_controls` | Settings | `1` | Shows animated keyboard, PlayStation or Xbox icons on the wheel and supported speaker screens. It does not hide Settings guidance. Lists only the active preset's device; with `controls_preset=auto` it switches to the device you used last. Held actions show their time, such as **(hold 4s)**. |
 | `vol_bar_height` | INI only | `0.085` | Height of the wheel volume indicator relative to screen height. |
 | `vol_bar_seconds` | INI only | `2` | After a volume change the bar stays on the open wheel for 0-10 seconds, then fades over half a second. Zero starts the fade immediately. |

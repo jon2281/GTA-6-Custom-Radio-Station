@@ -207,7 +207,7 @@ pub(crate) fn text_for(hash: u32) -> Option<*const c_char> {
 
 fn static_text(hash: u32) -> Option<*const c_char> {
     match hash & !HASH_GEN_BIT {
-        HASH_TITLE_RADIO => Some(c"CUSTOM RADIO SETTINGS".as_ptr()),
+        HASH_TITLE_RADIO => Some(crate::screen_title_ptr()),
         HASH_TITLE_REWIND => Some(c"REWIND SETTINGS".as_ptr()),
         REWIND_TAB => Some(c"GAMEPLAY".as_ptr()),
         0xC6AD_000C => Some(if REWIND_KEYBOARD.load(Ordering::Acquire) {
