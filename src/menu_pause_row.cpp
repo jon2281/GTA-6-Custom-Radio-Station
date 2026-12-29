@@ -13,6 +13,7 @@
 #include "menu_vise_route.hpp"
 #include "menu_vise_pause.hpp"
 #include "vise_radio_order.hpp"
+#include "mission_options.hpp"
 
 namespace fm::pause_row {
 namespace {
@@ -29,6 +30,8 @@ extern "C" {
     bool cr_publish(const Wire*,size_t);
     bool cr_install(uintptr_t,bool,bool);
     void cr_request_settings();
+    void cr_request_rewind(bool enabled,bool keyboard);
+    void cr_rewind_saved(bool enabled,bool failed);
     bool cr_exit_sidebar_supported();
     void cr_set_exit_sidebar(bool registered);
     bool cr_sidebar_can_select(bool exit_row);
@@ -76,18 +79,24 @@ bool enable_direct(DirectHook& h){
 }
 bool ready=false, shared=false, via_vise=false;
 SharedPause companion;
-api15::PausePage official, exit_page;
-std::atomic<bool> exit_selected{false}, exit_prompt{false};
+api15::PausePage official, exit_page, rewind_page;
+std::atomic<api15::PausePage*> selected{&official};
+std::atomic<bool> exit_prompt{false};
 // VISE can remember a plugin row after focus moves to a stock destination.
 // Ignore that callback so the same press continues to Map or Settings.
 void request_sidebar_page(bool exit_row){
     exit_prompt=false;
     if(!cr_sidebar_can_select(exit_row))return;
-    exit_selected=exit_row;
+    selected=exit_row ? &exit_page : &official;
     cr_request_settings();
 }
 void request_radio_page(){ request_sidebar_page(false); }
 void request_exit_page(){ request_sidebar_page(true); }
+void request_rewind_page(){
+    exit_prompt=false;
+    selected=&rewind_page;
+    cr_request_rewind(vice_rewind::mission_rewinds(),vice_rewind::keyboard.load());
+}
 }
 // Native UI commands can arrive after the key was released. Default to
 // keyboard ownership in a draft instead of guessing from the held keys.
@@ -110,9 +119,9 @@ extern "C" void cr_log(const char* text){
     if(auto fn=report.load())fn("native radio: %s",text);
 }
 extern "C" bool cr_vise_activate() {
-    const bool exit=exit_selected.load();
-    if((exit ? exit_page : official).activate()){
-        exit_prompt=exit;
+    auto page=selected.load();
+    if(page->activate()){
+        exit_prompt=page==&exit_page;
         return true;
     }
     cr_log("VISE pause page busy; keeping normal Settings");
@@ -120,7 +129,7 @@ extern "C" bool cr_vise_activate() {
 }
 extern "C" bool cr_vise_return() {
     exit_prompt=false;
-    if((exit_selected.load() ? exit_page : official).finish())return true;
+    if(selected.load()->finish())return true;
     cr_log("VISE could not restore radio row focus");
     return false;
 }
@@ -180,8 +189,9 @@ void shutdown(){
     shared=false;
     via_vise=false;
     exit_prompt=false;
-    exit_selected=false;
+    selected=&official;
     cr_set_exit_sidebar(false);
+    rewind_page.stop();
     exit_page.stop();
     official.stop();
     companion.stop();
@@ -252,7 +262,10 @@ void install(LogFn log,const menu::Actions& actions,const vise_host_api_v1* host
             return;
         }
         if(ordered){
-            cr_log("VISE 1.1.0 top-level Custom Radio Settings enabled; Quit Game stays with vise-menu");
+            // Only the verified host supports both pass-through and top-level ordering.
+            if(!rewind_page.supported(host) || !rewind_page.defer(request_rewind_page,cr_settings_input,true))
+                cr_log("Rewind Settings unavailable; leaving radio and Quit Game unchanged");
+            cr_log("VISE 1.1.0 top-level settings enabled; Quit Game stays with vise-menu");
         }else if(actions.request_exit_game){
             if(cr_exit_sidebar_supported() && exit_page.supported(host))
                 exit_page.defer(request_exit_page,cr_settings_input);
@@ -282,6 +295,9 @@ bool service(menu::NativePane& model,const menu::Actions& actions,bool paused,bo
     }
     if(result==api15::PausePage::Result::added){
         cr_log("Custom Radio Settings registered via VISE pause_menu API on first script tick");
+        const auto rewind=rewind_page.register_on_tick(false,true);
+        if(rewind==api15::PausePage::Result::added)cr_log("Rewind Settings registered via VISE pause_menu API after radio");
+        if(rewind==api15::PausePage::Result::failed)cr_log("Rewind Settings unavailable; leaving radio and Quit Game unchanged");
         const auto extra=exit_page.register_on_tick(true);
         cr_set_exit_sidebar(extra==api15::PausePage::Result::added);
         if(extra==api15::PausePage::Result::added) cr_log("Exit Game registered with confirmation and focus check");
@@ -298,6 +314,14 @@ bool service(menu::NativePane& model,const menu::Actions& actions,bool paused,bo
     bool refresh=false;
     Event e{};
     while(cr_poll(&e)){
+        // Own event channel. Never open, mutate or republish a radio model here.
+        if(e.kind==10){
+            const bool saved=e.row==0 && (e.value==0 || e.value==1) &&
+                             vice_rewind::save_mission_rewinds(e.value!=0);
+            cr_rewind_saved(vice_rewind::mission_rewinds(),!saved);
+            if(!saved)cr_log("Rewind Settings could not be saved; previous value restored");
+            continue;
+        }
         switch(e.kind){
         case 1: model.open(actions);break;
         case 2: {

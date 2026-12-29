@@ -172,7 +172,32 @@ static int check_exit_request() {
     std::puts("PASS opt-in, invalid window rejection and normal close command on hidden test window");
     return 0;
 }
+#include "paired_prompts.inc"
 int wmain(int argc, wchar_t **argv) {
+    if(argc==3 && std::wstring(argv[1])==L"--check-paired")return check_paired_prompts(argv[2]);
+    if(argc==2 && std::wstring(argv[1])==L"--check-nina-and-art"){
+        const auto* voice=fm::menu::field("dj_voice");
+        const auto* cover=fm::menu::field("cover_art");
+        REQUIRE(voice && cover);
+        REQUIRE(voice->choices=="0|1|2|3" && voice->group=="Playback & volume");
+        REQUIRE(cover->label=="Show cover art" && cover->group=="Wheel & appearance");
+        REQUIRE(cover->tier==fm::menu::Tier::regular && !cover->restart);
+        REQUIRE(parse_config(kDefaultIni).cover_art);
+        std::string ini="dj_voice=1\r\ncover_art=1\r\ndj_youtube_web=1\r\n";
+        for(int v : {0,1,2,3,0,3}){
+            REQUIRE(fm::menu::valid(*voice,std::to_string(v)));
+            ini=fm::menu::edited(ini,"dj_voice",std::to_string(v));
+            for(int art : {0,1}){
+                ini=fm::menu::edited(ini,"cover_art",std::to_string(art));
+                const auto config=parse_config(ini);
+                REQUIRE(config.dj_voice==v && config.cover_art==bool(art));
+                REQUIRE(config.dj_youtube_web);
+            }
+        }
+        REQUIRE(!fm::menu::valid(*voice,"4"));
+        std::puts("PASS four host choices, cover on/off, YouTube Music selection retained");
+        return 0;
+    }
     if(argc==2 && std::wstring(argv[1])==L"--check-exit")return check_exit_request();
     // Unbuffered, so a crash still shows the last check that passed.
     std::setvbuf(stdout, nullptr, _IONBF, 0);

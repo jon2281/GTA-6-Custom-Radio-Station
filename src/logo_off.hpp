@@ -18,6 +18,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include "cover_art.hpp"
 
 namespace fm {
 
@@ -89,7 +90,7 @@ bool logo_pictures_failed();
 std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::wstring>& logos);
 // From the game's script thread, every tick: whether the off picture should show now. Does nothing until VISE's
 // game UI is there; checks 4 times a second.
-void logo_off_tick(double dt, bool off);
+void logo_off_tick(double dt, bool off, const std::shared_ptr<const CoverImage>& cover={}, bool web=false);
 // At the end: gives the logo back to the game (best effort: VISE takes pictures back only on the script thread).
 void logo_off_stop();
 

@@ -186,8 +186,8 @@ void CoverArt::worker()
         }
         std::shared_ptr<const CoverImage> img;
         bool ok = false;
-        if (auto it = mem_.find(r.key); it != mem_.end()) {
-            img = it->second;
+        if (auto it = mem_.find(r.key); it != mem_.end() && it->second.source.lock()==r.art) {
+            img = it->second.image;
             ok = img != nullptr;
         } else {
             ok = load(r, img);
@@ -201,12 +201,12 @@ void CoverArt::worker()
         {
             std::lock_guard<std::mutex> lk(mu_);
             in_flight_ = false;
-            if (want_key_ == r.key) {
+            if (want_key_ == r.key && want_.art==r.art) {
                 image_ = img;
                 done_key_ = r.key;
             }
             if (ok && img) {
-                mem_[r.key] = img;
+                mem_[r.key] = {img,r.art};
                 if (mem_.size() > 8) mem_.clear();
             }
         }
@@ -221,7 +221,7 @@ std::shared_ptr<const CoverImage> CoverArt::tick(const std::string& key, const s
     std::shared_ptr<const CoverImage> img;
     {
         std::lock_guard<std::mutex> lk(mu_);
-        if (key != want_key_) {
+        if (key != want_key_ || want_.art!=art) {
             want_key_ = key;
             want_ = Request{key, file, art, what, fallback};
             image_.reset();

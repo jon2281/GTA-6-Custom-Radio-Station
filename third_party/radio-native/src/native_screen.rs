@@ -58,6 +58,8 @@ const HASH_PREFIX: u32 = 0xC6AD_0000;
 const HASH_GEN_BIT: u32 = 0x0800;
 const HASH_SLOT_MASK: u32 = 0x07FF;
 const HASH_TITLE_RADIO: u32 = 0xC6AD_0009;
+const HASH_TITLE_REWIND: u32 = 0xC6AD_000A;
+const REWIND_TAB: u32 = 0xC6AD_000B;
 const FIRST_DYNAMIC_SLOT: u32 = 0x0010;
 
 /// Our row items (trailing metadata `kind`).
@@ -65,6 +67,12 @@ const KIND_ROW: u32 = 7;
 
 pub(crate) const SCREEN_NONE: u32 = 0;
 pub(crate) const SCREEN_RADIO: u32 = 2;
+const SCREEN_REWIND: u32 = 3;
+const REWIND_EDIT: u32 = 10;
+static REWIND_KEYBOARD: AtomicBool = AtomicBool::new(true);
+static REWIND_ENABLED: AtomicBool = AtomicBool::new(false);
+static REWIND_FAILED: AtomicBool = AtomicBool::new(false);
+static REWIND_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) static ORIG_FILL_TABS: AtomicUsize = AtomicUsize::new(0);
 pub(crate) static ORIG_FILL_ROWS: AtomicUsize = AtomicUsize::new(0);
@@ -99,16 +107,44 @@ unsafe extern "C" {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn cr_request_settings() {
+    request_page(SCREEN_RADIO);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn cr_request_rewind(enabled: bool, keyboard: bool) {
+    REWIND_KEYBOARD.store(keyboard, Ordering::Release);
+    REWIND_ENABLED.store(enabled, Ordering::Release);
+    REWIND_FAILED.store(false, Ordering::Release);
+    request_page(SCREEN_REWIND);
+}
+
+// Saving stays on the existing service tick. The UI gets back the actual
+// persisted value, including when the settings file is read-only.
+#[unsafe(no_mangle)]
+pub extern "C" fn cr_rewind_saved(enabled: bool, failed: bool) {
+    REWIND_ENABLED.store(enabled, Ordering::Release);
+    REWIND_FAILED.store(failed, Ordering::Release);
+    REWIND_CHANGED.store(true, Ordering::Release);
+}
+
+fn retire_screen() -> u32 {
+    let old = ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel);
+    if old == SCREEN_RADIO {
+        crate::enqueue(2, 0, 0, 0);
+    }
+    old
+}
+
+fn request_page(kind: u32) {
     if crate::READY.load(Ordering::Acquire) && crate::pause_entries::official() {
         crate::pause_entries::cr_cancel_sidebar_return();
         // Selection after a host rebuild supersedes any abandoned session.
-        if ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO {
-            crate::enqueue(2, 0, 0, 0);
+        if retire_screen() != SCREEN_NONE {
             CATEGORY.store(0, Ordering::Release);
             ACTIVE_MENU.store(0, Ordering::Release);
             *screen_lock() = None;
         }
-        request(SCREEN_RADIO);
+        request(kind);
     }
 }
 
@@ -137,7 +173,7 @@ fn release_page() -> bool {
     true
 }
 
-/// Asks the next Settings screen to be ours (`SCREEN_RADIO`).
+/// Asks the next Settings screen to show the selected page.
 pub(crate) fn request(screen: u32) {
     PENDING_MS.store(now_ms().max(1), Ordering::Release);
     PENDING_SCREEN.store(screen, Ordering::Release);
@@ -159,8 +195,12 @@ pub(crate) fn text_for(hash: u32) -> Option<*const c_char> {
     if (hash & HASH_PREFIX_MASK) == HASH_PREFIX {
         return Some(get_text(hash));
     }
-    if hash == HASH_SETTINGS_SCREEN_TITLE && ACTIVE_SCREEN.load(Ordering::Acquire) == SCREEN_RADIO {
-        return Some(get_text(HASH_TITLE_RADIO));
+    if hash == HASH_SETTINGS_SCREEN_TITLE {
+        return match ACTIVE_SCREEN.load(Ordering::Acquire) {
+            SCREEN_RADIO => Some(get_text(HASH_TITLE_RADIO)),
+            SCREEN_REWIND => Some(get_text(HASH_TITLE_REWIND)),
+            _ => None,
+        };
     }
     None
 }
@@ -168,6 +208,12 @@ pub(crate) fn text_for(hash: u32) -> Option<*const c_char> {
 fn static_text(hash: u32) -> Option<*const c_char> {
     match hash & !HASH_GEN_BIT {
         HASH_TITLE_RADIO => Some(c"CUSTOM RADIO SETTINGS".as_ptr()),
+        HASH_TITLE_REWIND => Some(c"REWIND SETTINGS".as_ptr()),
+        REWIND_TAB => Some(c"GAMEPLAY".as_ptr()),
+        0xC6AD_000C => Some(if REWIND_KEYBOARD.load(Ordering::Acquire) {
+            c"HOLD BACKTICK".as_ptr()
+        } else { c"HOLD LB + RB".as_ptr() }),
+        0xC6AD_000D => Some(c"Allow mission rewinds".as_ptr()),
         _ => None,
     }
 }
@@ -208,9 +254,31 @@ fn screen_lock() -> std::sync::MutexGuard<'static, Option<Screen>> {
     SCREEN.lock().unwrap_or_else(|e| e.into_inner())
 }
 pub(crate) fn active() -> bool {
-    ACTIVE_SCREEN.load(Ordering::Acquire) == SCREEN_RADIO
+    ACTIVE_SCREEN.load(Ordering::Acquire) != SCREEN_NONE
 }
 fn build(kind: u32) -> Screen {
+    if kind == SCREEN_REWIND {
+        // Dedicated stable slots below FIRST_DYNAMIC_SLOT. No radio tabs,
+        // hidden radio items or contextual pages ever enter this model.
+        set_text(14, if REWIND_FAILED.load(Ordering::Acquire) {
+            "Could not save Rewind-settings.ini. The previous setting is still active."
+        } else if REWIND_KEYBOARD.load(Ordering::Acquire) {
+            "Hold Backtick (` below Esc) to rewind. Release to resume. This option also allows mission gameplay. Cutscenes and mission progress stay unchanged."
+        } else {
+            "Hold LB + RB to rewind. Release to resume. This option also allows mission gameplay. Cutscenes and mission progress stay unchanged."
+        });
+        return Screen {
+            tabs: vec![ScreenTab {
+                cat_id: REWIND_TAB,
+                sections: vec![ScreenSection { title_slot: 12, rows: vec![0] }],
+            }],
+            rows: vec![Row {
+                current: usize::from(REWIND_ENABLED.load(Ordering::Acquire)),
+                count: 2, minimum: 0, step: 1, kind: 0, flags: 0, visibility: ENABLED,
+                token: REWIND_TAB, label_slot: 13, desc_slot: 14,
+            }],
+        };
+    }
     let mut out = Screen::default();
     if kind != SCREEN_RADIO {
         return out;
@@ -305,7 +373,9 @@ fn row_set(ix: usize, to: i32) {
         return;
     }
     if crate::enqueue(
-        if matches!(row.kind, 0 | 2) { 3 } else { 4 },
+        if ACTIVE_SCREEN.load(Ordering::Acquire) == SCREEN_REWIND {
+            REWIND_EDIT
+        } else if matches!(row.kind, 0 | 2) { 3 } else { 4 },
         ix as u32,
         to,
         row.token,
@@ -326,10 +396,16 @@ fn subpage(s: &Screen) -> Option<(u32, u32)> {
     })
 }
 fn refresh_model() -> Option<u32> {
-    if !active() || !crate::CHANGED.swap(false, Ordering::AcqRel) {
+    let kind = ACTIVE_SCREEN.load(Ordering::Acquire);
+    let changed = match kind {
+        SCREEN_REWIND => &REWIND_CHANGED,
+        SCREEN_RADIO => &crate::CHANGED,
+        _ => return None,
+    };
+    if !changed.swap(false, Ordering::AcqRel) {
         return None;
     }
-    let fresh = build(SCREEN_RADIO);
+    let fresh = build(kind);
     let mut screen = screen_lock();
     let before = screen.as_ref().and_then(subpage);
     let after = subpage(&fresh);
@@ -1326,8 +1402,7 @@ pub(crate) unsafe extern "system" fn hook_fill_tabs(this: *mut c_void) {
     };
     if kind == SCREEN_NONE {
         crate::pause_entries::cr_cancel_sidebar_return();
-        if ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO {
-            crate::enqueue(2, 0, 0, 0);
+        if retire_screen() != SCREEN_NONE {
             if crate::pause_entries::official() {
                 release_page();
             }
@@ -1340,8 +1415,7 @@ pub(crate) unsafe extern "system" fn hook_fill_tabs(this: *mut c_void) {
     }
     let screen = build(kind);
     if screen.tabs.is_empty() {
-        if ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO {
-            crate::enqueue(2, 0, 0, 0);
+        if retire_screen() != SCREEN_NONE {
             *screen_lock() = None;
         }
         if crate::pause_entries::official() {
@@ -1350,7 +1424,9 @@ pub(crate) unsafe extern "system" fn hook_fill_tabs(this: *mut c_void) {
         unsafe { orig(this) };
         return;
     }
-    if !same_menu {
+    if !same_menu && kind == SCREEN_REWIND {
+        crate::log("opening Rewind Settings");
+    } else if !same_menu {
         crate::enqueue(1, 0, 0, 0);
         crate::enqueue(5, 0, 0, 0);
         crate::log("opening Custom Radio Settings");
@@ -1417,7 +1493,9 @@ unsafe fn fill_page(page_model: *mut c_void, cat_id_ptr: *const u32, announce: b
         CATEGORY.store(cat_id, Ordering::Release);
         LINEAR.store(0, Ordering::Release);
         DIRTY.store(true, Ordering::Release);
-        crate::enqueue(5, i as u32, 0, 0);
+        if ACTIVE_SCREEN.load(Ordering::Acquire) == SCREEN_RADIO {
+            crate::enqueue(5, i as u32, 0, 0);
+        }
     }
     // 1. The previous tab's sections and items go through the title's own `cat == 0` path.
     let zero_cat: u32 = 0;
@@ -1829,9 +1907,9 @@ pub(crate) unsafe extern "system" fn hook_settings_app_exit(
     a2: usize,
     a3: usize,
 ) -> usize {
-    let radio = ACTIVE_SCREEN.swap(SCREEN_NONE, Ordering::AcqRel) == SCREEN_RADIO;
+    let old = retire_screen();
+    let radio = old == SCREEN_RADIO;
     if radio {
-        crate::enqueue(2, 0, 0, 0);
         // Legacy landing may reattach inside the original exit. VISE can
         // reset selection during that call, so restore its row afterwards.
         if !crate::pause_entries::official() {
@@ -1847,7 +1925,7 @@ pub(crate) unsafe extern "system" fn hook_settings_app_exit(
     let result = unsafe { orig(app, a1, a2, a3) };
     // A synchronous rebuild clears VISE's selection. Return ownership to
     // the host after that rebuild, not just before it.
-    if radio && release_page() && crate::pause_entries::official() {
+    if old != SCREEN_NONE && release_page() && radio && crate::pause_entries::official() {
         unsafe { crate::pause_entries::after_radio_exit() };
     }
     result
@@ -2286,6 +2364,61 @@ mod tests {
         assert!(text_for(HASH_SETTINGS_SCREEN_TITLE).is_none());
         row_set(2, 1);
         assert!(!unsafe { cr_poll(&mut e) });
+
+        // Exercise the second VISE page with a populated radio model. The
+        // native widgets own Accept and Back. Only an actual change posts.
+        crate::pause_entries::set_official_for_test(true);
+        crate::READY.store(true, Ordering::Release);
+        cr_request_rewind(true, true);
+        assert_eq!(take_pending(), SCREEN_REWIND);
+        assert_eq!(unsafe { CStr::from_ptr(static_text(0xC6AD_000C).unwrap()) }, c"HOLD BACKTICK");
+        cr_request_rewind(true, false);
+        assert_eq!(unsafe { CStr::from_ptr(static_text(0xC6AD_000C).unwrap()) }, c"HOLD LB + RB");
+        assert_eq!(take_pending(), SCREEN_REWIND);
+        assert_eq!(take_pending(), SCREEN_NONE);
+        let rewind = build(SCREEN_REWIND);
+        assert_eq!((rewind.tabs.len(), rewind.rows.len()), (1, 1));
+        assert_eq!((rewind.rows[0].kind,rewind.rows[0].current), (0,1));
+        assert_eq!(rewind.tabs[0].cat_id, REWIND_TAB);
+        assert_eq!(dispatch(&rewind, REWIND_TAB, 0, BACK, false), Dispatch::Pass);
+        assert_eq!(dispatch(&rewind, REWIND_TAB, 0, ACCEPT, true), Dispatch::Pass);
+        assert_eq!(dispatch(&rewind, REWIND_TAB, 0, DEFAULT_ALL, true), Dispatch::Handled);
+        assert_eq!(dispatch(&rewind, REWIND_TAB, 0, DEFAULT_ONE, true), Dispatch::Handled);
+        ACTIVE_SCREEN.store(SCREEN_REWIND, Ordering::Release);
+        *screen_lock() = Some(rewind);
+        let title = text_for(HASH_SETTINGS_SCREEN_TITLE).unwrap();
+        assert_eq!(unsafe { CStr::from_ptr(title) }, c"REWIND SETTINGS");
+        crate::CHANGED.store(true, Ordering::Release);
+        refresh_model();
+        assert_eq!(screen_lock().as_ref().unwrap().tabs[0].cat_id, REWIND_TAB);
+        assert!(crate::CHANGED.load(Ordering::Acquire));
+        row_set(1, 0);
+        row_set(0, 2);
+        row_set(0, 1);
+        assert!(!unsafe { cr_poll(&mut e) });
+        row_set(0, 0);
+        assert!(unsafe { cr_poll(&mut e) });
+        assert_eq!((e.kind, e.row, e.value), (REWIND_EDIT, 0, 0));
+        cr_rewind_saved(true, true);
+        refresh_model();
+        assert_eq!(row_current(0), 1);
+        let help=|| unsafe { CStr::from_ptr(get_text(HASH_PREFIX | 14)) }.to_str().unwrap();
+        assert!(help().contains("Could not save"));
+        row_set(0, 0);
+        assert!(unsafe { cr_poll(&mut e) });
+        assert_eq!((e.kind, e.value), (REWIND_EDIT, 0));
+        cr_rewind_saved(false, false);
+        refresh_model();
+        assert_eq!(row_current(0), 0);
+        assert!(help().contains("Cutscenes and mission progress stay unchanged"));
+        cr_request_settings();
+        assert_eq!(take_pending(), SCREEN_RADIO);
+        assert!(!active());
+        assert!(text_for(HASH_SETTINGS_SCREEN_TITLE).is_none());
+        assert!(!unsafe { cr_poll(&mut e) });
+        assert_eq!(build(SCREEN_RADIO).tabs.len(), 2);
+        crate::READY.store(false, Ordering::Release);
+        crate::pause_entries::set_official_for_test(false);
     }
 
     #[test]

@@ -57,7 +57,11 @@ private:
     std::string want_key_;
     std::shared_ptr<const CoverImage> image_;   // the picture for done_key_ (null = the song has none)
     std::string done_key_;
-    std::unordered_map<std::string, std::shared_ptr<const CoverImage>> mem_;
+    struct Cached {
+        std::shared_ptr<const CoverImage> image;
+        std::weak_ptr<const std::vector<uint8_t>> source;
+    };
+    std::unordered_map<std::string,Cached> mem_;
 };
 
 } // namespace fm

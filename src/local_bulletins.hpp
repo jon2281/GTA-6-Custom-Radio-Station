@@ -161,7 +161,7 @@ struct LocalDesk {
         last_report=id; since_report=0;
         return id;
     }
-    int joke(){
+    int joke(bool nina_only=false){
         if(!have) return 0;
         auto take=[&](int n) {
             if (joke_times[n]>0 && elapsed-joke_times[n]<900.)return 0;
@@ -169,11 +169,11 @@ struct LocalDesk {
         };
         const int stars=std::min(current.stars,prev.stars);
         if(stars>=3) if(int id=take(98))return id;
-        if(stars>0)for(int n:{4,19,84})if(int id=take(n))return id;
+        if(!nina_only && stars>0)for(int n:{4,19,84})if(int id=take(n))return id;
         if(current.worn_engine && prev.worn_engine)if(int id=take(70))return id;
         if(current.fast && prev.fast)if(int id=take(36))return id;
         if(current.sky==prev.sky && (current.sky==Sky::rain || current.sky==Sky::fog))if(int id=take(1))return id;
-        if(current.area==Area::beach && prev.area==Area::beach)if(int id=take(9))return id;
+        if(!nina_only && current.area==Area::beach && prev.area==Area::beach)if(int id=take(9))return id;
         if(current.period()==4 && prev.period()==4)if(int id=take(27))return id;
         return 0;
     }

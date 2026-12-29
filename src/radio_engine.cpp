@@ -6,6 +6,7 @@
 // Streams use WinHTTP, so both http:// and https:// station URLs work.
 
 #include "radio_engine.hpp"
+#include "tenet_feedback.hpp"
 #include "spotify_dialogue.hpp"
 #include "spotify_car.hpp"
 #include "server_music.hpp"
@@ -996,6 +997,28 @@ void RadioEngine::set_files(std::vector<std::wstring> files)
     files_new_ = true;
 }
 
+bool RadioEngine::tenet_cursor(unsigned& song,int& at) const
+{
+    song=title_seq_.load();
+    const unsigned rate=np_rate_.load();
+    const int lag=tenet_depth_ms_.load();
+    if (!rate || !song || lag<0 || !np_len_.load() || seek_ms_ || track_cmd_)return false;
+    const double ms=1000.*double(np_pos_.load())/rate - lag;
+    if(ms<0 || ms>86400000. || song!=title_seq_.load())return false;
+    at=int(ms);
+    return true;
+}
+
+bool RadioEngine::tenet_local_seek(int station,int generation,unsigned song,int at,uint64_t time,unsigned serial)
+{
+    if(!tenet_active() || !tenet_local(station) || at<0 || station!=station_.load() ||
+       generation!=station_gen_.load() || song!=title_seq_.load() || seek_ms_ || track_cmd_)return false;
+    std::lock_guard<std::mutex> lk(tenet_lock_);
+    tenet_seek_={station,generation,song,at,time,serial};
+    tenet_waiting_=true;
+    return true;
+}
+
 void RadioEngine::seek_by(int ms)
 {
     if (is_spotify(station_.load())) spotify_seek_by(ms);
@@ -1147,6 +1170,7 @@ void RadioEngine::worker()
     int yt_fails = 0;   // YouTube songs in a row that gave no sound
 
     unsigned spot_song = 0;
+    std::shared_ptr<const std::vector<uint8_t>> spot_art;
     int spot_media = 0;
     int capture_target = 0;
     SpotifyCaptureWatch capture_watch;
@@ -1443,7 +1467,9 @@ void RadioEngine::worker()
             const bool probe = native && media == 1 && (feed_ == 0 || g_tuned_feed.load() == feed_);
             if (!probe) {
                 capture_watch = {};
-            } else if (matched && !capture_watch.failed()) {
+            } else if (!matched) {
+                capture_watch.session_absent();
+            } else if (!capture_watch.failed()) {
                 const auto stamp = GetTickCount64();
                 const bool started = capture_target == 1;
                 const auto signal = started ? spotcap_signal_ms() : 0;
@@ -1500,11 +1526,11 @@ void RadioEngine::worker()
                 continue;
             }
             if (!sp.found && spot_song != ~0u) {
-                spot_song = ~0u;
+                spot_song = ~0u;spot_art.reset();
                 publish_title(app, app, std::string("Open ") + app + " to play");
             }
             if (sp.found && sp.song_id != spot_song) {
-                spot_song = sp.song_id;
+                spot_song = sp.song_id;spot_art=sp.art;
                 if (sp.title.empty()) {
                     log_("custom-radio: [%s] nothing loaded in the player yet", app);
                     publish_title(app, app, std::string("Play a song in ") + app);
@@ -1512,6 +1538,13 @@ void RadioEngine::worker()
                     const std::string text = sp.artist.empty() ? sp.title : sp.artist + " - " + sp.title;
                     log_("custom-radio: [%s] %s", app, text.c_str());
                     publish_title(text, sp.title, sp.artist, {}, sp.art);
+                }
+            }else if(sp.found && !sp.title.empty() && sp.art!=spot_art){
+                // A late picture is the same track. Keep the counter used
+                // by rewind receipts, DJ scheduling and song-change hints.
+                std::lock_guard<std::mutex> lk(title_mx_);
+                if(np_.title==sp.title && np_.artist==sp.artist){
+                    np_.art=sp.art;spot_art=sp.art;
                 }
             }
             np_rate_ = 1000;
@@ -1893,6 +1926,28 @@ void RadioEngine::worker()
         if (!was_playing) away_s = 0;
         if (!was_playing) { out.resume(); was_playing = true; pace_clock = 0; }
 
+        // One absolute restore on the decoder thread. Never leak into a new song
+        // or override a later skip, manual scrub, pause, or source switch.
+        if(tenet_waiting_.load()){
+            LocalRewind rewind{};
+            {
+                std::lock_guard<std::mutex> lk(tenet_lock_);
+                rewind=tenet_seek_;
+                tenet_waiting_=false;
+            }
+            const auto target=uint64_t(rewind.at)*src->rate/1000;
+            if (vice_tenet::current_restore(rewind.serial) && GetTickCount64()-rewind.time<=750 && rewind.generation==src_gen &&
+                rewind.generation==station_gen_.load() && rewind.song==title_seq_.load() &&
+                rewind.station==src_station && rewind.station==station_.load() &&
+                tenet_active() && tenet_local(src_station) && !seek_ms_ && !track_cmd_ &&
+                src->rate && target<played && target<src->length() && src->seek(target)) {
+                out.flush();
+                np_pos_=played=target;
+                pace_clock=0;
+                vice_tenet::confirm_restore(rewind.serial);
+                if(log_)log_("tenet: #%u local decoder restored to %d ms",rewind.serial,rewind.at);
+            } else if(log_)log_("tenet: local restore declined");
+        }
         // Scrubbing: move through the current song (local files).
         if (const int ms = seek_ms_.exchange(0); ms != 0 && !is_stream(src_station) && src->rate) {
             const int64_t step = (int64_t)ms * src->rate / 1000;
@@ -1922,6 +1977,7 @@ void RadioEngine::worker()
             // longer stops Custom's music in the game, and a game that reads ahead finds music ready.
             constexpr long long kFeedTarget = 48000LL * 7 / 10;   // keep about 0.7 s ready
             const long long depth = game_feed_depth(feed_);
+            tenet_depth_ms_.store(depth<0 || depth>96000 ? -1 : int(depth/48),std::memory_order_relaxed);
             if (depth >= 0) {
                 pace_clock = 0;
                 if (depth >= kFeedTarget) { Sleep(5); continue; }

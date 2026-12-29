@@ -1,5 +1,6 @@
 // logo_off.cpp  --  the off picture as Custom's logo on the wheel (see logo_off.hpp).
 #include "logo_off.hpp"
+#include "vice_wheel_art.hpp"
 
 #include <vise.h>
 #include <windows.h>
@@ -18,17 +19,9 @@ namespace fm {
 
 namespace {
 
-// The start of VISE's game UI table, vise_gameui_api_v1 (core/include/vise/game_ui.hpp; the same layout in VISE
-// 0.4 to 0.7), up to picture_bind. The table only grows at its end. The 33 entries from status to radio_tile_set
-// aren't used.
-struct GameUi {
-    uint32_t size, version, available, reserved;
-    void* ctx;
-    void* unused[33];
-    vise_status_t (VISE_CALL* picture_load)(void* ctx, const char* path, const char* name, uint64_t* out_key);
-    vise_status_t (VISE_CALL* picture_release)(void* ctx, uint64_t key);
-    vise_status_t (VISE_CALL* picture_bind)(void* ctx, uint64_t asset_key, uint64_t picture_key);
-};
+// Request the SDK table and gate appended fields by their runtime size.
+using GameUi=vise_gameui_api_v1;
+WheelCover g_wheel_cover;
 static_assert(offsetof(GameUi, picture_load) == 0x18 + 33 * sizeof(void*), "VISE game UI table layout");
 using GetGameUi = int (VISE_CALL*)(void* out_api, uint32_t api_size);
 
@@ -248,7 +241,7 @@ bool load(Picture& p)
 }
 
 // Puts the right picture on Custom's logo: the off logo while Custom isn't playing, else Custom's logo.
-void show(bool off)
+void show(bool off, const WheelCover::Image& cover,bool web)
 {
     uint64_t want = 0;
     if (off && g_has_off && load(g_off)) want = g_off.key;
@@ -258,16 +251,31 @@ void show(bool off)
         g_ui_off = true;
         return;
     }
+    if(!off && want && cover){
+        const bool changed=cover!=g_wheel_cover.displayed;
+        if(const auto current=g_wheel_cover.prepare(g_ui,cover)){
+            if(changed)LOG("vice-wheel: %s cover uploaded",web?"YouTube Music":"Spotify");
+            want=current;
+        }
+    }
     if (!want || want == g_bound) return;
     const vise_status_t st = g_ui.picture_bind(g_ui.ctx, kCustomLogoAsset, want);
     if (st == VISE_ERR_UNAVAILABLE) return;
     if (st != VISE_OK) {
+        if(want==g_wheel_cover.key){
+            g_wheel_cover.failed=cover;
+            g_wheel_cover.displayed.reset();
+            LOG("vice-wheel: cover bind failed, retaining station logo (%d)",int(st));
+            return;
+        }
         LOG("logo: VISE couldn't put the logo on the wheel (status %d)", (int)st);
         g_on.failed = true;
         g_ui_off = true;
         return;
     }
     if (!g_bound) LOG("logo: Custom's logo comes from VISE's pictures");
+    if(want==g_wheel_cover.key)LOG("vice-wheel: cover bound to Custom");
+    else if(g_bound && g_bound==g_wheel_cover.key)LOG("vice-wheel: station logo restored");
     g_bound = want;
 }
 
@@ -351,7 +359,7 @@ std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::w
 
 bool logo_pictures_failed() { return g_started && g_ui_off; }
 
-void logo_off_tick(double dt, bool off)
+void logo_off_tick(double dt, bool off, const WheelCover::Image& cover,bool web)
 {
     if (!g_started || g_ui_off) return;
     g_timer -= dt;
@@ -363,7 +371,7 @@ void logo_off_tick(double dt, bool off)
         g_ui_wait = 2.0;
         if (!get_ui()) return;
     }
-    if (g_custom) show(off);
+    if (g_custom) show(off,cover,web);
     // The stations of your own: one picture each (once). One VISE can't take shows Custom's logo instead.
     for (StationPicture& s : g_stations) {
         if (s.done) continue;
@@ -396,6 +404,7 @@ void logo_off_stop()
     g_stations.clear();
     if (!g_custom) return;
     if (g_bound && g_ui.picture_bind(g_ui.ctx, kCustomLogoAsset, 0) == VISE_OK) g_bound = 0;
+    if(!g_bound)g_wheel_cover.release(g_ui);
     for (Picture* p : {&g_on, &g_off}) {
         g_release_tries = 0;
         while (p->key && !g_bound && g_release_tries++ < 4) {

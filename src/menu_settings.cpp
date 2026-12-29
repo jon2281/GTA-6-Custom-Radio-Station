@@ -363,7 +363,7 @@ const std::vector<ControlsPreset> &controls_presets() {
         both.insert(both.end(), keys.begin(), keys.end());
         const Assigned assigned[] = {
             // auto: the keyboard keys and the controller wheel buttons together. The controls box
-            // shows the device used last (and Xbox or PlayStation names for the controller in use).
+            // shows both columns, with Xbox or PlayStation icons for the controller in use.
             {"auto", both},
             {"xbox", pad},
             {"dualsense",

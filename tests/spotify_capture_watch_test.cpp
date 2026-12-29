@@ -107,5 +107,35 @@ int main()
     w = {};
     w.update(107000, false, true, false, 0, false);
     assert(w.reason == Reason::browser);
+    // An active player can vanish from the Windows session list during
+    // skip. The incoming player has not yet produced its first PCM packet.
+    for (unsigned gap : {300u,4900u,6200u,34000u}) {
+        w={}; w.update(1000,true,true,false,1000,true);
+        w.update(2120,true,true,false,1000,true);
+        w.session_absent();
+        const unsigned back=2120+gap;
+        w.update(back,true,true,false,1000,false);
+        w.update(back+300,true,true,false,back+289,true);
+        assert(!w.failed());
+        w.update(back+6288,true,true,false,back+289,true);
+        assert(!w.failed());
+        w.update(back+6289,true,true,false,back+289,true);
+        assert(w.reason==Reason::silent);
+        w.session_absent();
+        w.update(back+6300,true,true,false,back+6300,true);
+        assert(w.reason==Reason::silent); // no flips after real failure
+    }
+    w={}; w.update(500,true,true,false,500,true); w.session_absent();
+    w.update(10000,true,true,false,500,false);
+    w.update(15999,true,true,false,500,false); assert(!w.failed());
+    w.update(16000,true,true,false,500,false); assert(w.reason==Reason::silent);
+    w={}; w.update(500,true,true,false,500,true); w.session_absent();
+    w.update(10000,true,true,false,10000,false);
+    w.update(16000,true,true,false,16000,false); assert(w.reason==Reason::no_reader);
+    w={}; w.session_absent(); w.update(30000,true,true,true,30000,true);
+    assert(w.reason==Reason::device);
+    w={}; w.session_absent(); w.update(30000,false,true,false,30000,true);
+    assert(w.reason==Reason::browser);
+    puts("PASS skip across missing session, stale PCM, real silence and reader failures, latched Direct and device errors");
     puts("PASS native PCM, missing Custom reader, stall grace, latched fallback, manual pause, device and web fallback");
 }

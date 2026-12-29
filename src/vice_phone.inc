@@ -19,18 +19,96 @@ bool phone_replay_ready(const vicephone::Favorite& item,uint64_t now,bool car){
         media.pos_s>=0 && media.title==item.title && media.artist==item.artist;
 }
 bool phone_portable=false;
+#include "vice_switch.inc"
 
 
-bool service_music_phone(const vise::game::NativeInvoker& inv,vise::NativeHandle veh,vise::NativeHandle ped,bool focused,bool allowed,bool car,uint64_t now){
+bool phone_transport(vicephone::Action cmd,bool car,uint64_t now,bool quick=false,bool playing=false){
+    using Act=vicephone::Action;
+    vice_break.transport(now);
+    fm::spotify_phone_cancel_resume();
+    auto notify=[&](const char* text,uint64_t at){
+        if(!quick)phone_ui.note(text,at);
+        else logf("vice-home: %s",text);
+    };
+    if(car && !our_live() && !g_custom_here){
+        notify("Tune the car radio to Custom",now);return true;
+    }
+    const bool same=vice_phone_source();
+    if(quick && !same)return false;
+    const auto state=fm::spotify_state();
+    const bool web=vice_web_player();
+    const bool actual=state.target==1 && state.found && state.current(web,now) &&
+                      web==fm::radio_web::enabled();
+    const bool commanded=quick?playing:fm::vice_transport::pauseButton(
+        same,g_active || vice_extra_player(),g_user_paused,actual,state.playing);
+    if(cmd==Act::play && commanded){
+        g_user_paused=true;phone_portable=false;
+        notify("Paused",now);logf("vice-phone: pause");return true;
+    }
+    if(!quick && cmd==Act::play && web){
+        phone_start.begin(false,car,now);return true;
+    }
+    if(web && !fm::radio_web::from_shortcut().pid){
+        notify("Open YouTube Music - Radio",now);return true;
+    }
+    if(!same && !g_engine.select_station(g_spotify_station)){
+        notify("Enable this source in Settings",now);return true;
+    }
+    if(!(vice_extra_player()?cur_engine().request_media():request_selected_player(true))){notify("Player unavailable",now);return true;}
+    if(cmd==Act::play){
+        if(same && actual && !state.playing)fm::spotify_phone_resume(state);
+        g_user_paused=false;
+        phone_portable=!car && !g_custom_here;
+        notify("Play requested",now);
+        logf("vice-phone: play (%s)",phone_portable?"portable":"radio");
+    } else {
+        const auto st=fm::spotify_state();
+        if(!same || !st.found || st.target!=1 || !st.current(web,now) || fm::radio_web::enabled()!=web){
+            notify("Start a song in the player first",now);return true;
+        }
+        const bool next=cmd==Act::next;
+        if(web && phone_stream_safe){
+            resume_after_pause("YouTube Music track request");
+            phone_portable=!car && !g_custom_here;
+        }
+        if(next)cur_engine().next_track();else cur_engine().prev_track();
+        g_np.skipped(g_cur_x,now);
+        logf("vice-phone: %s track",next?"next":"previous");
+        notify(next?"Next requested":"Previous requested",now);
+    }
+    return true;
+}
+
+bool service_music_phone(const vise::game::NativeInvoker& inv,vise::NativeHandle veh,vise::NativeHandle ped,bool focused,bool allowed,bool car,uint64_t now,bool transportOwned){
     using Act=vicephone::Action;
     if(car || !g_cfg.spotify || !vice_phone_source())phone_portable=false;
-    if(!phone_ui.prepare(now,[](const char *fmt,int status=0){logf(fmt,status);}))return false;
+    if(!phone_ui.prepare(now,[](const char *fmt,int status=0){logf(fmt,status);})){
+        if(phone_start.ticket)phone_start.finish(false);
+        return false;
+    }
     const bool was=phone_ui.opened;
-    auto cmd=phone_ui.poll(allowed,g_pad_now,now,focused);
+    // Shield only the accept mappings while the *actual* Vice Air icon is
+    // selected. The raw keyboard/controller edge is still available to poll.
+    // A full handset shield follows only if we win the overlay claim.
+    if(!was)phone_ui.protectedSelect=!transportOwned && phone_ui.protectAccept(allowed,focused,g_pad_now);
+    if(!was && phone_ui.protectedSelect){
+        using vise::game::joaat32;
+        for(const auto hash:{joaat32("INPUT_FRONTEND_ACCEPT"),joaat32("INPUT_GAME_MENU_ACCEPT"),
+                             joaat32("INPUT_SCRIPT_RDOWN")})
+            inv.invoke_void(vise::natives::PAD::DISABLE_CONTROL_ACTION,0,hash,false);
+    }
+    auto cmd=phone_ui.poll(allowed,g_pad_now,now,focused,transportOwned);
     if(phone_ui.opened)fm::radio_web::phone_scan_until.store(now+1100);
+    if(phone_start.ticket){
+        phone_start.poll(inv,veh,ped,car,allowed && focused,now);
+        // One tap means one transport action, including the completion frame.
+        cmd=Act::none;
+    }
     if(phone_ui.paused_since)return true;
-    if(cmd==Act::open)logf("vice-phone: opened (%s, %s)",car?"vehicle":"on foot",phone_ui.fallback?"selected icon":"tile event");
-    if(was && !phone_ui.opened)logf("vice-phone: closed (%s)",phone_ui.reason);
+    if(cmd==Act::open)logf("vice-phone: opened (%s, %s, %s)",car?"vehicle":"on foot",
+        phone_ui.fallback?"selected icon":"tile event",phone_ui.protectedSelect?"accept protected":"native accept");
+    if(was && !phone_ui.opened)logf("vice-phone: closed (%s, %llu ms)",phone_ui.reason,
+        static_cast<unsigned long long>(now>=phone_ui.launch?now-phone_ui.launch:0));
     if(!phone_ui.opened)return was;
     phone_theme.load(g_dir);
     if(!phone_loaded && !g_dir.empty()){
@@ -112,10 +190,10 @@ bool service_music_phone(const vise::game::NativeInvoker& inv,vise::NativeHandle
     }
     if(now<phone_changing_until){phone_ui.note("Switching player",now);return true;}
     if(cmd==Act::change){
+        fm::spotify_phone_cancel_resume();
+        vice_break.transport(now);
         const bool web=vice_web_player();
-        if(!web && !fm::radio_web::from_shortcut().pid){
-            phone_ui.note("Open YouTube Music - Radio",now);return true;
-        }
+        if(!web){phone_start.begin(true,car,now);return true;}
         const auto scan=fm::radio_web::phone_sessions.load();
         if(!vicephone::fresh(scan,now)){
             phone_ui.note("Checking players. Try again",now);return true;
@@ -176,39 +254,7 @@ bool service_music_phone(const vise::game::NativeInvoker& inv,vise::NativeHandle
         }
         return true;
     }
-    if(car && !our_live() && !g_custom_here){
-        phone_ui.note("Tune the car radio to Custom",now);return true;
-    }
-    const bool same=vice_phone_source();
-    const bool commanded=(g_active || vice_extra_player()) && !g_user_paused && same;
-    if(cmd==Act::play && commanded){
-        g_user_paused=true;phone_portable=false;
-        phone_ui.note("Paused",now);logf("vice-phone: pause");return true;
-    }
-    if(vice_web_player() && !fm::radio_web::from_shortcut().pid){
-        phone_ui.note("Open YouTube Music - Radio",now);return true;
-    }
-    if(!same && !g_engine.select_station(g_spotify_station)){
-        phone_ui.note("Enable this source in Settings",now);return true;
-    }
-    if(!(vice_extra_player()?cur_engine().request_media():request_selected_player(true))){phone_ui.note("Player unavailable",now);return true;}
-    if(cmd==Act::play){
-        g_user_paused=false;
-        phone_portable=!car && !g_custom_here;
-        phone_ui.note("Play requested",now);
-        logf("vice-phone: play (%s)",phone_portable?"portable":"radio");
-    } else {
-        const auto st=fm::spotify_state();
-        if(!same || !st.found || st.target!=1 || fm::radio_web::enabled()!=bool(vice_web_player())){
-            phone_ui.note("Start a song in the player first",now);return true;
-        }
-        const bool next=cmd==Act::next;
-        if(next)cur_engine().next_track();else cur_engine().prev_track();
-        g_np.skipped(g_cur_x,now);
-        logf("vice-phone: %s track",next?"next":"previous");
-        phone_ui.note(next?"Next requested":"Previous requested",now);
-    }
-    return true;
+    return phone_transport(cmd,car,now);
 }
 
 void refresh_music_phone(bool car,bool portable,uint64_t now){
@@ -255,8 +301,8 @@ void refresh_music_phone(bool car,bool portable,uint64_t now){
     }
     const bool source=vice_phone_source() && g_spotify_station>=0 && g_cfg.spotify;
     const auto media=fm::spotify_state();
-    const bool pending=now<phone_changing_until || fm::radio_web::enabled()!=v.youtube;
-    const bool ready=source && !pending && media.target==1 && media.found;
+    const bool pending=phone_start.ticket || now<phone_changing_until || fm::radio_web::enabled()!=v.youtube;
+    const bool ready=source && !pending && media.target==1 && media.found && media.current(v.youtube,now);
     if(ready){
         if(v.menu && !media.title.empty()){
             v.shuffle=fm::spotify_phone_shuffle(v.youtube);
@@ -281,10 +327,11 @@ void refresh_music_phone(bool car,bool portable,uint64_t now){
             }
         }
     }
-    if(pending)v.mode="SWITCHING PLAYER";
+    if(phone_start.ticket)v.mode="STARTING YOUTUBE MUSIC";
+    else if(pending)v.mode="SWITCHING PLAYER";
     else if(car && !our_live() && !g_custom_here)v.mode="TUNE TO CUSTOM";
     else if(!source)v.mode="PRESS PLAY TO SELECT";
-    else if(!ready)v.mode="START A SONG IN THE APP";
+    else if(!ready)v.mode=v.youtube?"PRESS PLAY TO RESUME":"START A SONG IN THE APP";
     else v.mode=std::string(car?"IN CAR":portable?"ON FOOT":g_custom_here?"RADIO":"ON FOOT")+
         (v.playing?"  /  PLAYING":"  /  PAUSED");
     phone_ui.present(std::move(v),now);

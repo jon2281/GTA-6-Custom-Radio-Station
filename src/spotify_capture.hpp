@@ -117,6 +117,10 @@ struct SpotifyCaptureWatch {
     Failure reason = Failure::none;
     std::uint64_t last_signal = 0, last_read = 0;
     static constexpr std::uint64_t timeout = 6000;
+    // While the target is missing from Windows' media list, no PCM or
+    // decoder read can be expected. Start both timers on reacquisition.
+    // Do not clear a latched failure or reopen a failed device mid-song.
+    void session_absent() { last_signal = last_read = 0; }
     bool failed() const { return reason != Failure::none; }
     const char* why() const {
         switch (reason) {

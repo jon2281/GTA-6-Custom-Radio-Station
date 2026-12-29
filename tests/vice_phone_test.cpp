@@ -1,4 +1,6 @@
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
 #include <cassert>
 #include <iostream>
@@ -10,6 +12,7 @@ static SHORT quiet_keys(int k){return k==key_down?SHORT(0x8000):0;}
 using namespace vicephone;
 static unsigned tile=73,event=73,owner=0;
 static bool callActive=false,home=true,ours=true,locked=false,filling=false;
+static bool staleSample=false;
 static unsigned generation=0,clearGen=0,kind=0,focusId=0;
 static int slot=4;
 static vise_status_t VISE_CALL chosen(void*,vise_gameui_phone_app_v1* o){
@@ -26,6 +29,7 @@ static vise_status_t VISE_CALL grid(void*,vise_gameui_phone_grid_v1* g){
 }
 static vise_status_t VISE_CALL missing(void*,vise_gameui_phone_app_v1*){return VISE_ERR_NOT_FOUND;}
 static vise_status_t VISE_CALL screen(void*,vise_gameui_phone_state_v1* o){
+    if(staleSample)return VISE_ERR_UNAVAILABLE;
     o->home_clear_generation=clearGen;o->home_fill_active=filling;
     o->focused_app_kind=kind;o->focused_tile_id=o->focused_app_id=focusId;
     o->home_fill_generation=generation;o->home_active=home;o->focused_slot=slot;o->overlay_token=owner;o->native_overlay_busy=owner!=0;return VISE_OK;
@@ -201,6 +205,32 @@ int main(){
     assert(p.poll(true,b,28800)==Action::none && !p.pending_until && !owner);
     event=tile;p.poll(true,0,28900);filling=false;++generation;kind=VISE_GAMEUI_PHONE_FOCUS_STOCK_APP;
     assert(p.poll(true,0,29000)==Action::none && !p.pending_until && !owner);
+    // Never let a prior custom tile suppress a press on a stock app, a call
+    // or a new home generation. Play the exact raw accept path on a valid tile.
+    kind=VISE_GAMEUI_PHONE_FOCUS_NONE;slot=gridSlot=4;gridId=tile;
+    gridEnabled=inputs=ours=true;locked=callActive=filling=false;
+    focusId=0;event=0;owner=0;p.api.phone_selected_app=chosen;
+    assert(p.protectAccept(true,true,0));
+    assert(!p.protectAccept(true,false,a) && !p.protectAccept(false,true,a));
+    assert(!p.protectAccept(true,true,b) && !p.protectAccept(true,true,XINPUT_GAMEPAD_DPAD_RIGHT));
+    gridId=tile+1;assert(!p.protectAccept(true,true,0));gridId=tile;
+    gridEnabled=false;assert(!p.protectAccept(true,true,0));gridEnabled=true;
+    gridSlot=-1;assert(!p.protectAccept(true,true,0));gridSlot=4;
+    filling=true;assert(!p.protectAccept(true,true,0));filling=false;
+    callActive=true;assert(!p.protectAccept(true,true,0));callActive=false;
+    owner=99;assert(!p.protectAccept(true,true,0));owner=0;
+    locked=true;assert(!p.protectAccept(true,true,0));locked=false;
+    slot=5;assert(!p.protectAccept(true,true,0));slot=4;
+    kind=VISE_GAMEUI_PHONE_FOCUS_STOCK_APP;assert(!p.protectAccept(true,true,0));kind=0;
+    assert(p.protectAccept(true,true,a));
+    assert(p.poll(true,a,30000)==Action::open && owner && p.fallback);
+    staleSample=true;p.poll(true,0,30015);assert(owner && p.opened);
+    staleSample=false;p.poll(true,0,30032);assert(owner && p.opened);
+    home=false;p.poll(true,0,30048);assert(!owner && !p.opened);
+    home=true;assert(p.poll(true,a,30155)==Action::open && owner);
+    staleSample=true;p.poll(true,0,30175);p.poll(true,0,30265);
+    assert(!owner && !p.opened);staleSample=false;
+    std::cout<<"PASS pre-launch accept guard and transient status recovery\n";
     std::cout<<"PASS fresh grid, held modifier, rapid reopen, deferred launch, active fill, stock app protection\n";
     std::cout<<"PASS focus recovery, selected icon, stale launch, track art, display data and session gates\n";
     std::cout<<"PASS tile events, controls, focus loss, calls, owner isolation, close and content\n";

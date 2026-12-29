@@ -16,6 +16,7 @@ namespace vicephone {
 
 enum class Row { spotify, youtube, transport, previous, next, shuffle, repeat, theme, saved, exportPage, count };
 struct SavedRow { bool youtube=false; std::string title,artist; };
+inline constexpr int stripWidth=820,stripHeight=76;
 struct View {
     std::string title, artist, player, mode, note;
     bool playing = false, youtube = false, xbox = true;
@@ -35,6 +36,7 @@ struct View {
     float progress = 0;
     double elapsed=0,duration=0;
     std::shared_ptr<const fm::CoverImage> cover;
+    bool homeStrip=false;
 };
 
 } // namespace vicephone

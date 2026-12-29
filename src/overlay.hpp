@@ -17,6 +17,8 @@ namespace fm {
 // Keep device identity separate: "A" may be a keyboard key or an Xbox button.
 struct ControlHint {
     std::string action,keyboard,buttons;
+    std::string pad_note{}; // applies only to the controller glyph
+    bool paired=false;
 };
 // SUB_Audio: the inventory list fades first. Its details stack (including
 // the playbar) and proxy prompts are children on entry, siblings on exit.

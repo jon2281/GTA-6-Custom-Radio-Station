@@ -1,4 +1,6 @@
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include "vice_handset_art.hpp"
 #include <cassert>
 #include <chrono>
@@ -8,12 +10,12 @@
 
 namespace {
 constexpr int W=690,H=1206;
-void save(const char* name,std::vector<uint8_t> out){
+void save(const char* name,std::vector<uint8_t> out,int width=W,int height=H){
     BITMAPFILEHEADER head{};
     BITMAPINFOHEADER info{};
     head.bfType=0x4d42;head.bfOffBits=sizeof(head)+sizeof(info);
     head.bfSize=head.bfOffBits+DWORD(out.size());
-    info.biSize=sizeof(info);info.biWidth=W;info.biHeight=-H;
+    info.biSize=sizeof(info);info.biWidth=width;info.biHeight=-height;
     info.biPlanes=1;info.biBitCount=32;info.biCompression=BI_RGB;
     for(size_t i=0;i<out.size();i+=4)std::swap(out[i],out[i+2]);
     std::ofstream file(name,std::ios::binary);
@@ -123,6 +125,18 @@ void exercise(){
     v.progress=std::numeric_limits<float>::quiet_NaN();
     v.elapsed=std::numeric_limits<double>::infinity();v.artist="\xff\xf0\x86";
     render();assert(color(out,345,290)!=0xeb4616);
+    v={};v.homeStrip=v.playing=true;
+    for(const char* tag:{"buttons","idle","RS","R3","K"}){
+        v.note=tag;
+        for(bool dark:{true,false}){
+            v.sunset=dark;
+            v.title=v.note=="idle"?"No song loaded":dark?"Midnight Drive":"The Long Way Home Through the City";
+            assert(art.raster(v,out) && out.size()==size_t(stripWidth)*stripHeight*4);
+            assert(out[3]==0 && out[size_t(38*stripWidth+310)*4+3]>230);
+            auto path="strip-"+v.note+(dark?"-dark.bmp":"-light.bmp");
+            save(path.c_str(),out,stripWidth,stripHeight);
+        }
+    }
     std::cout<<"PASS raster size, opacity, channel order, artwork aspect and alpha, UTF-8, fallback, both controller layouts\n";
     std::cout<<"PASS reversible day/sunset, unavailable, hollow, filled and pending heart states\n";
 }

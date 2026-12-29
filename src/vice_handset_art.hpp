@@ -103,12 +103,13 @@ struct Page {
         record(67,53);
     }
     void text(float x,float y,float w,float size,unsigned color,std::string_view str,
-              bool bold=false,gp::StringAlignment align=gp::StringAlignmentCenter){
+              bool bold=false,gp::StringAlignment align=gp::StringAlignmentCenter,
+              gp::StringTrimming trim=gp::StringTrimmingEllipsisCharacter){
         if(str.empty())return;
         const auto s=utf(str);
         gp::StringFormat fmt;
         fmt.SetFormatFlags(gp::StringFormatFlagsNoWrap);
-        fmt.SetTrimming(gp::StringTrimmingEllipsisCharacter);
+        fmt.SetTrimming(trim);
         fmt.SetAlignment(align);
         fmt.SetLineAlignment(gp::StringAlignmentCenter);
         const bool symbol=std::any_of(s.begin(),s.end(),[](wchar_t c){return c>=0xd83c && c<=0xd83e;});
@@ -455,6 +456,7 @@ struct HandsetArt {
     bool raster(const View& v,std::vector<uint8_t>& rgba) noexcept {
         using namespace handset_detail;
         try{
+            if(v.homeStrip)return token && strip(v,rgba);
             if(!token || (!v.menu && !cover(v.cover)))return false;
             rgba.resize(size_t(width)*height*4);
             {
@@ -476,6 +478,95 @@ struct HandsetArt {
         }catch(...){return false;}
     }
 private:
+    // The same painter and lazy worker as the full app. The home row uses
+    // one 820 x 76 texture fitted into the phone's 744 x 69 logical cell.
+    // The shared decoder limits the long edge to 192 px. Work on a
+    // bounded copy here on the existing painter thread. Keep RGBA byte
+    // order end to end. A bad or delayed thumbnail never hides the title.
+    static bool thumbnail(handset_detail::Page& p,const fm::CoverImage& art){
+        using namespace handset_detail;
+        const auto w=art.w,h=art.h;
+        if(w<1 || h<1 || w>192 || h>192 || art.rgba.size()!=size_t(w)*h*4)return false;
+        auto bytes=art.rgba;
+        gp::Bitmap bmp(w,h,w*4,PixelFormat32bppARGB,bytes.data());
+        if(bmp.GetLastStatus()!=gp::Ok)return false;
+        const float side=float(std::min(w,h));
+        gp::GraphicsPath frame;
+        if(frame.AddArc(10,8,20,20,180,90)!=gp::Ok ||
+           frame.AddArc(50,8,20,20,270,90)!=gp::Ok ||
+           frame.AddArc(50,48,20,20,0,90)!=gp::Ok ||
+           frame.AddArc(10,48,20,20,90,90)!=gp::Ok || frame.CloseFigure()!=gp::Ok)return false;
+        gp::ImageAttributes edges;
+        if(edges.SetWrapMode(gp::WrapModeTileFlipXY)!=gp::Ok)return false;
+        const auto state=p.g.Save();
+        const bool ok=p.g.SetClip(&frame)==gp::Ok &&
+            p.g.SetInterpolationMode(gp::InterpolationModeHighQualityBicubic)==gp::Ok &&
+            p.g.SetPixelOffsetMode(gp::PixelOffsetModeHalf)==gp::Ok &&
+            p.g.DrawImage(&bmp,gp::RectF(10.f,8.f,60.f,60.f),(w-side)*.5f,(h-side)*.5f,
+                          side,side,gp::UnitPixel,&edges)==gp::Ok;
+        p.check(p.g.Restore(state));
+        if(ok){
+            gp::Pen line(rgb(p.colors.ink,53),1.f);
+            p.check(p.g.DrawPath(&line,&frame));
+        }
+        return ok;
+    }
+    static bool strip(const View& v,std::vector<uint8_t>& rgba){
+        using namespace handset_detail;
+        if(v.title.empty() || !v.playing)return false;
+        rgba.assign(size_t(stripWidth)*stripHeight*4,0);
+        gp::Bitmap image(stripWidth,stripHeight,stripWidth*4,PixelFormat32bppARGB,rgba.data());
+        if(image.GetLastStatus()!=gp::Ok)return false;
+        const auto& ink=v.sunset ? afterDark : daylight;
+        Page p(image,ink);
+        gp::GraphicsPath path;
+        constexpr int d=42;
+        p.check(path.AddArc(1,1,d,d,180,90));
+        p.check(path.AddArc(stripWidth-d-1,1,d,d,270,90));
+        p.check(path.AddArc(stripWidth-d-1,stripHeight-d-1,d,d,0,90));
+        p.check(path.AddArc(1,stripHeight-d-1,d,d,90,90));
+        p.check(path.CloseFigure());
+        gp::SolidBrush bg(rgb(ink.paper,245));
+        gp::Pen edge(rgb(ink.muted,125),2.f);
+        p.check(p.g.FillPath(&bg,&path));
+        p.check(p.g.DrawPath(&edge,&path));
+        // All three targets are the same size. The row starts at x=480
+        // in the 744-unit layout. Icons match the native focus centres.
+        // A combined symbol stays accurate across a cached play/pause toggle.
+        const bool dock=v.note=="buttons" || v.note=="idle";
+        const bool idle=v.note=="idle";
+        const auto glyph=idle?ink.muted:ink.accent;
+        auto skip=[&](float x,int dir){
+            p.triangle(x-dir*4,38,16,dir,glyph);
+            p.line(x+dir*14,24,x+dir*14,52,5,glyph);
+        };
+        auto toggle=[&](float x){
+            p.triangle(x-10,38,15,1,glyph);
+            p.line(x+8,26,x+8,50,5,glyph);p.line(x+18,26,x+18,50,5,glyph);
+        };
+        if(idle || !v.cover || !thumbnail(p,*v.cover))p.record(40,38);
+        if(dock){
+            constexpr auto x=[](float u){return u*float(stripWidth)/744.f;};
+            p.text(82,36,433,37,idle?ink.muted:ink.ink,v.title,true,gp::StringAlignmentNear,
+                   v.title.find(' ')<12?gp::StringTrimmingEllipsisWord:gp::StringTrimmingEllipsisCharacter);
+            p.line(x(480),15,x(480),61,2,ink.rule);
+            skip(x(522),-1);
+            toggle(x(612));
+            skip(x(702),1);
+        }else{
+            p.text(83,36,438,36,ink.ink,v.title,true,gp::StringAlignmentNear,
+                   v.title.find(' ')<12?gp::StringTrimmingEllipsisWord:gp::StringTrimmingEllipsisCharacter);
+            const bool key=v.note=="K",ps=v.note=="R3";
+            auto legend=[&](float x,std::string_view keyName,int dir){
+                if(dir)skip(x-24,dir);else toggle(x-25);
+                p.text(x-2,37,46,25,ink.ink,keyName,true);
+                p.line(x-51,16,x-51,60,2,ink.rule);
+            };
+            legend(572,key?"J":ps?"L1":"LB",-1);legend(673,v.note,0);legend(775,key?"L":ps?"R1":"RB",1);
+        }
+        p.g.Flush(gp::FlushIntentionSync);
+        return p.valid;
+    }
     ULONG_PTR token=0;
     std::vector<uint8_t> sleeve;
     std::weak_ptr<const fm::CoverImage> last;

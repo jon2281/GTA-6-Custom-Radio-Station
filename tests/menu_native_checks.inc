@@ -309,9 +309,11 @@ static int check_native_radio(bool stations_only=false){
         REQUIRE(r.current+r.minimum==std::stoi(field(id)->def));
         REQUIRE(!field(id)->restart);
     }
-    REQUIRE(row("dj_voice").kind==NativeRow::choice && row("dj_voice").maximum==2);
+    REQUIRE(row("dj_voice").kind==NativeRow::choice && row("dj_voice").maximum==3);
     REQUIRE(row("dj_voice").label=="DJ voice: Studio male");
-    REQUIRE(row("dj_voice").help.find("Fennec pack")!=std::string::npos);
+    REQUIRE(row("dj_voice").help.find("DJ Nina (British)")!=std::string::npos);
+    REQUIRE(row("cover_art").tab=="APPEARANCE" && row("cover_art").enabled);
+    REQUIRE(row("cover_art").help.find("Custom radio wheel")!=std::string::npos);
     REQUIRE(row("dj_spacing_seconds").step==10 && row("dj_spacing_seconds").minimum==10 && row("dj_spacing_seconds").maximum==590);
     REQUIRE(row("dj_voice_percent").maximum==100 && row("dj_voice_percent").label=="DJ volume (%)");
     REQUIRE(row("dj_news_minutes").help.find("Off")!=std::string::npos && row("dj_news_minutes").maximum==120);
@@ -381,6 +383,16 @@ static int check_native_radio(bool stations_only=false){
     REQUIRE(!command(9,"shuffle") && !command(8,"shuffle"));
     REQUIRE(change("volume",89) && (row("volume").flags & NativeRow::reset_all));
     REQUIRE(change("volume",90) && !(row("volume").flags & (NativeRow::reset|NativeRow::reset_all)));
+    REQUIRE(change("dj_voice",3) && row("dj_voice").label=="DJ voice: DJ Nina (British)");
+    REQUIRE(data["dj_voice"]=="3" && row("dj_voice").current==3);
+    REQUIRE(change("dj_voice",0) && row("dj_voice").label=="DJ voice: Fennec");
+    REQUIRE(change("dj_voice",2) && row("dj_voice").label=="DJ voice: Studio female");
+    REQUIRE(change("dj_voice",1) && row("dj_voice").label=="DJ voice: Studio male");
+    n.tab(4);
+    REQUIRE(change("cover_art",0) && data["cover_art"]=="0" && !row("cover_art").current);
+    REQUIRE(change("cover_art",1) && data["cover_art"]=="1" && row("cover_art").current);
+    n.tab(0);
+    std::cout<<"PASS native host selection including Nina, cover setting and wheel help.\n";
     REQUIRE(change("level_songs",0) && !row("level_target").enabled);
     REQUIRE(!change("world_share",55));
     n.tab(3);REQUIRE(change("world_genre",1) && !row("world_share").enabled);

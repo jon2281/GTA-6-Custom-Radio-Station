@@ -108,6 +108,13 @@ public:
     void set_feed(int f) { feed_ = f; }   // extra 0..1 factor (e.g. distance to the car), smoothed
     // Where the sound comes from, for playback heard from outside (see spatial_dsp.hpp); smoothed.
     void set_spatial(const SpatialParams& p) { std::lock_guard<std::mutex> lk(spatial_mx_); spatial_ = p; }
+    int tenet_generation() const { return station_gen_.load(); }
+    bool tenet_active() const { return playing_ && game_feed_ && !quit_; }
+    bool tenet_local(int i) const {
+        return i>=0 && i<count() && !is_spotify(i) && stations_[i].url.empty() && !stations_[i].youtube;
+    }
+    bool tenet_cursor(unsigned& song, int& at) const;
+    bool tenet_local_seek(int station,int generation,unsigned song,int at,uint64_t time,unsigned serial);
     void seek_by(int ms);             // scrub the current song (local files); negative = back
     void set_shuffle(bool on);
     // Repeat (issue #57): the song playing now is marked to play again, repeat_count times (0 = until
@@ -228,6 +235,11 @@ private:
     std::atomic<int>  station_gen_{0};   // bumped on station change / skip
     std::atomic<unsigned long long> hb_ms_{0};
     std::atomic<int>  track_cmd_{0};
+    struct LocalRewind { int station,generation; unsigned song; int at; uint64_t time; unsigned serial; };
+    std::mutex tenet_lock_;
+    LocalRewind tenet_seek_{};
+    std::atomic<bool> tenet_waiting_{false};
+    std::atomic<int> tenet_depth_ms_{-1};
     std::atomic<int>  seek_ms_{0};     // 0 = next file, 2 = previous file
     std::atomic<unsigned long long> np_pos_{0}, np_len_{0};   // frames
     std::atomic<unsigned> np_rate_{0};
