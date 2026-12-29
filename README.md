@@ -20,8 +20,12 @@
 | Long lists | Move forward and back through a long station or link list. Pages are smaller to fit the native menu's 256-row limit. |
 | Rewind | Use the separate [Vice Rewind preview](https://github.com/jon2281/Vice-Rewind-Source/tree/preview/rewind-5.3.7) in offline Story Mode. Check the pause rows and that a song resumes on release. |
 
+## VISE and streaming
+
+The pause menu recognizes the official Windows VISE 1.1.0 and 1.2.0 builds by version and file checksum. Other hosts use the fallback path. After a skip, a temporary player prompt no longer takes the next song’s place. This change was also [offered to Custom Radio](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/pull/175).
+
 ## Status
 
-This is source for testing. Live checks of the merged build are pending, particularly the phone artwork, Weazel News, pause menu and audio transitions. The installed 5.3.8 preview is a separate build.
+This branch is for testing. The Windows build passed 25 checks with the VISE 1.2.0 headers, plus 14 separate checks covering the menu, playback and compatibility. In-game checks are still pending for phone artwork, Weazel News, the pause menu and volume transitions. There is no installer for this branch.
 
 [Build and test locally](BUILD-VICE-AIR.md) · [Changes since the preview](https://github.com/jon2281/GTA-6-Custom-Radio-Station/compare/preview/vice-air-5.3.8...integration/kunaiss-2.1.0) · [Credits](CREDITS.md)

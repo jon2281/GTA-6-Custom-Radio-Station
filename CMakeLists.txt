@@ -169,6 +169,7 @@ foreach(t entry_power_test tenet_dedup_test rewind_pause_test mission_scene tene
 endforeach()
 
 target_link_libraries(rewind_pause_test PRIVATE vise::sdk_cpp)
+add_test(NAME rewind_pause_vise_120 COMMAND rewind_pause_test --vise-120)
 
 add_executable(vice_bubble_test EXCLUDE_FROM_ALL tests/vice_bubble_test.cpp)
 target_include_directories(vice_bubble_test PRIVATE src)
