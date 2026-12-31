@@ -2,6 +2,7 @@
 #include "menu_settings.hpp"
 #include "menu_settings_layout.hpp"
 #include <functional>
+#include "nina_drafts.hpp"
 namespace fm::menu {
 enum class AudioPath { game, starting, fallback, compatibility };
 using LocalMove = std::function<std::string()>; // bound to the file selected for confirmation
@@ -24,7 +25,19 @@ struct StationRow {
 enum TransportCommand : unsigned {
     MenuNextTrack = 1u, MenuPrevTrack = 2u, MenuPlayPause = 4u, MenuNextSource = 8u, MenuPrevSource = 16u, MenuRepeat = 32u
 };
+enum class StudioState { closed, open, unknown };
+struct NinaOptions {
+    bool linked=false,local=false,after=false,large=false;
+    StudioState studio=StudioState::closed;   // Liveness, never a saved preference.
+    bool operator==(const NinaOptions&) const = default;
+};
+enum class NinaSetting { local, after, large, open };
 struct Actions {
+    std::function<NinaOptions()> nina_read;
+    std::function<NinaInbox()> nina_inbox;
+    std::function<void(unsigned,unsigned)> nina_browse;  // Position and count only.
+    std::function<std::string(const NinaDraft&,NinaChange)> nina_pick;
+    std::function<std::string(NinaSetting,bool,NinaOptions)> nina_change;
     std::function<std::string(TransportCommand)> transport;
     std::function<std::string(const std::vector<SettingEdit>&)> save_batch;
     std::function<bool(std::map<std::string, std::string> &)> load;
@@ -50,6 +63,11 @@ struct Actions {
     std::function<std::string(const std::string &)> group_new;
     // Your sources: every music source, and turning one on or off (returns the message to show).
     std::function<std::vector<SourceRow>()> sources;
+    std::function<std::vector<SourceRow>()> tuning;
+    std::function<std::string(const std::string&)> tune_source;
+    // Copy only on request. Confirmation holds the exact preview, never a second clipboard read.
+    std::function<std::pair<std::string,LocalMove>()> preview_stream;
+    std::function<std::string()> refresh_streams;
     std::function<std::string(const std::string &, bool)> source_set;
     std::function<std::string(const std::string &)> remove, link_status, retry;
     std::function<AudioPath()> audio;

@@ -13,6 +13,7 @@
 #include "menu_vise_route.hpp"
 #include "menu_vise_pause.hpp"
 #include "vise_radio_order.hpp"
+#include "mission_options.hpp"
 
 namespace fm::pause_row {
 namespace {
@@ -29,6 +30,8 @@ extern "C" {
     bool cr_publish(const Wire*,size_t);
     bool cr_install(uintptr_t,bool,bool);
     void cr_request_settings();
+    void cr_request_rewind(bool enabled,bool keyboard);
+    void cr_rewind_saved(bool enabled,bool failed);
     bool cr_exit_sidebar_supported();
     void cr_set_exit_sidebar(bool registered);
     bool cr_sidebar_can_select(bool exit_row);
@@ -76,18 +79,24 @@ bool enable_direct(DirectHook& h){
 }
 bool ready=false, shared=false, via_vise=false;
 SharedPause companion;
-api15::PausePage official, exit_page;
-std::atomic<bool> exit_selected{false}, exit_prompt{false};
+api15::PausePage official, exit_page, rewind_page;
+std::atomic<api15::PausePage*> selected{&official};
+std::atomic<bool> exit_prompt{false};
 // VISE can remember a plugin row after focus moves to a stock destination.
 // Ignore that callback so the same press continues to Map or Settings.
 void request_sidebar_page(bool exit_row){
     exit_prompt=false;
     if(!cr_sidebar_can_select(exit_row))return;
-    exit_selected=exit_row;
+    selected=exit_row ? &exit_page : &official;
     cr_request_settings();
 }
 void request_radio_page(){ request_sidebar_page(false); }
 void request_exit_page(){ request_sidebar_page(true); }
+void request_rewind_page(){
+    exit_prompt=false;
+    selected=&rewind_page;
+    cr_request_rewind(vice_rewind::mission_rewinds(),vice_rewind::keyboard.load());
+}
 }
 // Native UI commands can arrive after the key was released. Default to
 // keyboard ownership in a draft instead of guessing from the held keys.
@@ -110,9 +119,9 @@ extern "C" void cr_log(const char* text){
     if(auto fn=report.load())fn("native radio: %s",text);
 }
 extern "C" bool cr_vise_activate() {
-    const bool exit=exit_selected.load();
-    if((exit ? exit_page : official).activate()){
-        exit_prompt=exit;
+    auto page=selected.load();
+    if(page->activate()){
+        exit_prompt=page==&exit_page;
         return true;
     }
     cr_log("VISE pause page busy; keeping normal Settings");
@@ -120,7 +129,7 @@ extern "C" bool cr_vise_activate() {
 }
 extern "C" bool cr_vise_return() {
     exit_prompt=false;
-    if((exit_selected.load() ? exit_page : official).finish())return true;
+    if(selected.load()->finish())return true;
     cr_log("VISE could not restore radio row focus");
     return false;
 }
@@ -129,6 +138,35 @@ extern "C" uintptr_t cr_vise_route(const unsigned char* entry) noexcept {
     if(!route)cr_log("unrecognized pause input handler; keeping the existing provider");
     via_vise=route!=0;
     return route;
+}
+// Custom Radio v2.1.0 (kunaiss and contributors), restricted here to exact verified VISE builds.
+static bool allowVisePages=false;
+// VISE 1.2 hooks the same three Settings functions as the radio (its native Settings Pages). Is the jump at `at`
+// VISE's own: an E9 / EB / FF 25 jump (or a short chain of them, a hook library's relay) that ends inside
+// vise_core.dll? Then the radio hooks in front of it: VISE's detours pass the call on untouched unless one of its own
+// pages is being opened, and the radio's do the same for theirs.
+extern "C" bool cr_vise_owns(uintptr_t at) noexcept {
+    if(!allowVisePages)return false;
+    const HMODULE core=GetModuleHandleW(L"vise_core.dll");
+    if(!core)return false;
+    const auto lo=reinterpret_cast<uintptr_t>(core);
+    uintptr_t hi=0;
+    __try{
+        const auto* dos=reinterpret_cast<const IMAGE_DOS_HEADER*>(core);
+        const auto* nt=reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(core)+dos->e_lfanew);
+        hi=lo+nt->OptionalHeader.SizeOfImage;
+        for(int hop=0;hop<4 && at;++hop){
+            if(at>=lo && at<hi)return hop>0;   // reached VISE through at least one jump
+            const auto* b=reinterpret_cast<const uint8_t*>(at);
+            if(b[0]==0xE9)at=at+5+uintptr_t(intptr_t(*reinterpret_cast<const int32_t*>(b+1)));
+            else if(b[0]==0xEB)at=at+2+uintptr_t(intptr_t(int8_t(b[1])));
+            else if(b[0]==0xFF && b[1]==0x25)at=*reinterpret_cast<const uintptr_t*>(at+6+uintptr_t(intptr_t(*reinterpret_cast<const int32_t*>(b+2))));
+            else return false;
+        }
+        return at>=lo && at<hi;
+    }__except(EXCEPTION_EXECUTE_HANDLER){
+        return false;
+    }
 }
 // Only the prevalidated native Settings callbacks are registered.
 // Defer activation until all of them and the sidebar are ready.
@@ -180,8 +218,9 @@ void shutdown(){
     shared=false;
     via_vise=false;
     exit_prompt=false;
-    exit_selected=false;
+    selected=&official;
     cr_set_exit_sidebar(false);
+    rewind_page.stop();
     exit_page.stop();
     official.stop();
     companion.stop();
@@ -215,10 +254,13 @@ void install(LogFn log,const menu::Actions& actions,const vise_host_api_v1* host
     const bool has_api=official.supported(host);
     // Both plugins load before the first script tick. Radio registers first,
     // then vise-menu registers Quit Game with its existing confirmation.
-    const bool ordered=has_api && host->abi_minor==10 && ordered_host();
+    const bool ordered=has_api && ordered_host(host->abi_minor);
     const bool use_api=ordered || (has_api && api15::PausePage::passes_press(host));
     if(has_api && !use_api)log("native radio: VISE 0.9 or newer; using the radio's own pause row");
+    allowVisePages=ordered && host->abi_minor==11;
+    if(allowVisePages)log("native radio: verified VISE 1.2 Settings Pages, checking shared menu");
     const bool installed=cr_install(reinterpret_cast<uintptr_t>(game),can_share,use_api);
+    allowVisePages=false;
     const bool dictionary=cr_uses_dictionary();
     // Three Settings widgets, plus text if needed and routing only on old hosts.
     bool ok=installed && count==3u+unsigned(!dictionary)+unsigned(!use_api);
@@ -252,7 +294,11 @@ void install(LogFn log,const menu::Actions& actions,const vise_host_api_v1* host
             return;
         }
         if(ordered){
-            cr_log("VISE 1.1.0 top-level Custom Radio Settings enabled; Quit Game stays with vise-menu");
+            // Only the verified hosts support both pass-through and top-level ordering.
+            if(!rewind_page.supported(host) || !rewind_page.defer(request_rewind_page,cr_settings_input,true))
+                cr_log("Rewind Settings unavailable; leaving radio and Quit Game unchanged");
+            cr_log(host->abi_minor==11 ? "VISE 1.2.x top-level settings enabled; Quit Game stays with vise-menu"
+                                            : "VISE 1.1.0 top-level settings enabled; Quit Game stays with vise-menu");
         }else if(actions.request_exit_game){
             if(cr_exit_sidebar_supported() && exit_page.supported(host))
                 exit_page.defer(request_exit_page,cr_settings_input);
@@ -282,6 +328,9 @@ bool service(menu::NativePane& model,const menu::Actions& actions,bool paused,bo
     }
     if(result==api15::PausePage::Result::added){
         cr_log("Custom Radio Settings registered via VISE pause_menu API on first script tick");
+        const auto rewind=rewind_page.register_on_tick(false,true);
+        if(rewind==api15::PausePage::Result::added)cr_log("Rewind Settings registered via VISE pause_menu API after radio");
+        if(rewind==api15::PausePage::Result::failed)cr_log("Rewind Settings unavailable; leaving radio and Quit Game unchanged");
         const auto extra=exit_page.register_on_tick(true);
         cr_set_exit_sidebar(extra==api15::PausePage::Result::added);
         if(extra==api15::PausePage::Result::added) cr_log("Exit Game registered with confirmation and focus check");
@@ -298,6 +347,14 @@ bool service(menu::NativePane& model,const menu::Actions& actions,bool paused,bo
     bool refresh=false;
     Event e{};
     while(cr_poll(&e)){
+        // Own event channel. Never open, mutate or republish a radio model here.
+        if(e.kind==10){
+            const bool saved=e.row==0 && (e.value==0 || e.value==1) &&
+                             vice_rewind::save_mission_rewinds(e.value!=0);
+            cr_rewind_saved(vice_rewind::mission_rewinds(),!saved);
+            if(!saved)cr_log("Rewind Settings could not be saved; previous value restored");
+            continue;
+        }
         switch(e.kind){
         case 1: model.open(actions);break;
         case 2: {

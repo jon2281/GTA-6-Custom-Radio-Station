@@ -1,5 +1,9 @@
 // spotify.cpp  --  Spotify through Windows' media controls (SMTC) and the per-app volume mixer.
 #include "spotify.hpp"
+#include "vice_wheel_art.hpp"
+#include "tenet_media.hpp"
+#include "tenet_receipt.hpp"
+#include "tenet_feedback.hpp"
 #include "phone_shuffle.hpp"
 #include "mixer_session.hpp"
 #include "mixer_record.hpp"
@@ -9,6 +13,8 @@
 #include "spotify_capture.hpp"
 #include "spotify_playback.hpp"
 #include "radio_web.hpp"
+#include "web_launch.hpp"
+#include "vice_transport.hpp"
 #include "linux_bridge.hpp"
 
 #include <windows.h>
@@ -55,6 +61,8 @@ bool g_available = false, g_capture = false, g_stopping = false;
 std::atomic<bool> g_quit{false};
 std::mutex g_mu;
 SpotifyState g_state;
+vice_transport::ExplicitPlay phoneResume{}; // protected by g_mu
+std::atomic<bool> phoneResumePending{false};
 enum : LONG { kCmdNext = 1, kCmdPrev = 2, kCmdShuffleOn = 3, kCmdShuffleOff = 4, kCmdRepeatOff = 5,
               kCmdRepeatOn = 100 };   // kCmdRepeatOn + n: repeat the song n more times (0 = until stopped)
 std::deque<LONG> g_cmds;
@@ -78,6 +86,151 @@ std::wstring lower(std::wstring s)
     for (auto& c : s) c = (wchar_t)towlower(c);
     return s;
 }
+
+// A one-shot command lives only in the in-process Windows controller. A helper
+// or Linux bridge cannot publish a usable generation or receive a request.
+std::atomic<uint64_t> g_tenet_generation{1};
+std::atomic<bool> g_tenet_waiting{false};
+tenet_media::Request g_tenet_request{}; // under g_mu
+
+bool tenet_native(SpotifyPlayback playback) {
+    return playback.playing && playback.volume == kSpotifyQuietVolume;
+}
+
+bool tenet_id(const std::wstring& id, bool web) {
+    if (web) return radio_web::session(id);
+    const auto name = lower(id);
+    return name == L"spotify.exe" || name == L"spotify" || name.find(L"spotifyab.spotifymusic_") == 0;
+}
+
+// Guard the entire controller iteration during the bounded observational retry.
+std::atomic<bool> g_receipt_probe{false};
+struct ReceiptProbe {
+    bool active = false, refreshed = false;
+    void enter() { active = true; g_receipt_probe.store(true); }
+    ~ReceiptProbe() {
+        if (!active) return;
+        // An early return or failed live poll must not leave cached transport
+        // or timing eligible for a later rewind. Nothing here drives a player.
+        if (!refreshed) {
+            std::lock_guard<std::mutex> lk(g_mu);
+            g_state.found = g_state.playing = false;
+            g_state.tenet_session = g_state.tenet_sample_ms = 0;
+        }
+        g_receipt_probe.store(false);
+    }
+};
+
+struct TenetPlayer {
+    tenet_media::Gap gap{};
+    radio_web::Binding binding{};
+    tenet_media::Verification check{};
+    // LastUpdatedTime uses the WinRT clock. GetTickCount64 remains the
+    // monotonic timeout and position-projection clock for the receipt.
+    using SourceTime = decltype(winrt::clock::now());
+    SourceTime dispatched{};
+    void invalidate() {
+        ++g_tenet_generation;
+        if (g_tenet_waiting.exchange(false)) L("tenet: rewind discarded after player change");
+        if (check.sent) L("tenet: #%u accepted seek verification interrupted after %llu ms",
+            check.original.serial, (unsigned long long)(GetTickCount64()-check.sent));
+        check = {};
+    }
+
+    void settle(uint64_t now, unsigned song, bool playing, double at, double duration,
+                SourceTime updated, SourceTime observed) {
+        if (!check.sent) return;
+        const bool fresh = tenet_media::published_after(dispatched, updated, observed);
+        const auto result = check.check(now, g_tenet_generation.load(), song, playing, at, duration, fresh);
+        if (result == tenet_media::Result::waiting) return;
+        const bool ok=result==tenet_media::Result::verified;
+        L("tenet: #%u player timeline %s after %llu ms, observed %.3f s, requested %.3f s",
+            check.original.serial, ok?"confirmed":"unconfirmed", (unsigned long long)(now-check.sent),
+            at, check.original.destination*.001);
+        if(ok)vice_tenet::confirm_restore(check.original.serial);
+        check = {};
+    }
+
+    void process(const GlobalSystemMediaTransportControlsSessionManager& mgr,
+                 const GlobalSystemMediaTransportControlsSession& s, const std::wstring& id,
+                 unsigned song, uint32_t activation, bool stable) noexcept {
+        if (!g_tenet_waiting.load()) return;
+        try {
+            tenet_media::Request cmd;
+            std::string title, artist;
+            {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (!g_tenet_waiting.exchange(false)) return;
+                cmd = g_tenet_request;
+                if (!g_cmds.empty() || g_state.song_id != cmd.song || !g_state.playing ||
+                    g_state.tenet_session != cmd.generation || !g_state.found) {
+                    L("tenet: skipped busy or replaced session");
+                    return;
+                }
+                title = g_state.title;
+                artist = g_state.artist;
+            }
+            const auto valid = [&] {
+                return vice_tenet::current_restore(cmd.serial) && stable && cmd.fresh(GetTickCount64()) && !g_quit && !g_seek_ms.load() &&
+                    !g_tenet_waiting.load() && cmd.generation == g_tenet_generation.load() &&
+                    activation == cmd.activation && activation == g_selection.current() &&
+                    song == cmd.song && tenet_native(g_playback.load()) &&
+                    cmd.web == radio_web::enabled() && radio_web::same_binding(binding, radio_web::bound.load());
+            };
+            if (!valid() || !tenet_id(id, cmd.web) || (cmd.web && !radio_web::valid(binding))) {
+                L("tenet: skipped stale request or changed route");
+                return;
+            }
+            bool found = false;
+            const auto sessions = mgr.GetSessions();
+            if (!sessions) { L("tenet: player list unavailable"); return; }
+            for (const auto& other : sessions) {
+                if (!other || !tenet_id(std::wstring(other.SourceAppUserModelId()), cmd.web)) continue;
+                if (found || other != s) { L("tenet: skipped ambiguous player"); return; }
+                found = true;
+            }
+            if (!found) { L("tenet: skipped missing player"); return; }
+            const auto propsRequest = s.TryGetMediaPropertiesAsync();
+            const auto props = propsRequest ? propsRequest.get() : nullptr;
+            const auto pb = s.GetPlaybackInfo();
+            const auto tl = s.GetTimelineProperties();
+            if (!props || !tl || !pb || pb.PlaybackStatus() != GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing ||
+                narrow(std::wstring(props.Title())) != title || narrow(std::wstring(props.Artist())) != artist) {
+                L("tenet: skipped changed track or paused player");
+                return;
+            }
+            const auto controls = pb.Controls();
+            const auto rate = pb.PlaybackRate();
+            const auto target = tl.StartTime() + std::chrono::milliseconds(cmd.destination);
+            const auto from = tl.MinSeekTime(), to = tl.MaxSeekTime();
+            const auto updated = tl.LastUpdatedTime();
+            const auto observed = winrt::clock::now();
+            // A future-dated pre-seek sample must not later pass as a receipt.
+            if (updated <= SourceTime{} || updated > observed) {
+                L("tenet: skipped invalid player timestamp");
+                return;
+            }
+            const auto pos = tl.Position() + (observed - updated);
+            const double at = std::chrono::duration<double>(pos - tl.StartTime()).count();
+            const double total = std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count();
+            if (!controls || !controls.IsPlaybackPositionEnabled() || (rate && std::abs(rate.Value() - 1.0) > .01) ||
+                (to > from && (target < from || target > to)) || !cmd.matches(GetTickCount64(), at, total) || !valid()) {
+                L("tenet: skipped unavailable seek, timeline change or expired request");
+                return;
+            }
+            // Exactly one request. Never change the transport state, volume, or queue.
+            const auto sent = GetTickCount64();
+            const auto dispatch = winrt::clock::now();
+            const auto op = s.TryChangePlaybackPositionAsync(target.count());
+            if (!op || !op.get()) { L("tenet: player declined absolute seek"); return; }
+            gap = {};
+            dispatched = dispatch;
+            check = {cmd, sent};
+            L("tenet: %s seek accepted, back %.2f s, awaiting timeline", cmd.web ? "RadioWeb" : "Spotify",
+              at - cmd.destination * .001);
+        } catch (...) { L("tenet: player unavailable, no retry"); }
+    }
+};
 
 PhoneShuffle g_phone_shuffle;
 
@@ -325,11 +478,12 @@ struct MixerSessions {
     ~MixerSessions(){restore_all();}
 };
 int set_mixer_volume(MixerSessions& owner,const std::vector<std::wstring>& names,float v,bool unmute=false,
-                     SpotifyMixerCheck* check=nullptr, bool web=false, bool repair=false)
+                     SpotifyMixerCheck* check=nullptr, bool web=false, bool repair=false,
+                     radio_web::Binding opening={})
 {
     int changed = 0;
     const auto chrome = std::find(names.begin(), names.end(), L"chrome.exe") != names.end();
-    const auto binding = !chrome ? radio_web::Binding{} :
+    const auto binding = !chrome ? radio_web::Binding{} : opening.pid ? opening :
         web && !repair ? radio_web::bound.load() : radio_web::from_shortcut();
     // Without a verified shortcut, never lower every Chrome session on the PC.
     // Also keep the two Chrome targets mutually exclusive on this machine.
@@ -387,7 +541,9 @@ int set_mixer_volume(MixerSessions& owner,const std::vector<std::wstring>& names
                                     } else {
                                         auto& entry=owner.sessions[id];
                                         entry.volume=vol;
-                                        entry.due=0;
+                                        // A switch can fail while the previous player is still
+                                        // active. Its mixer lease must be independent of this one.
+                                        entry.due=opening.pid ? GetTickCount64()+2400 : 0;
                                         const float base=recover ? g_mixer_record.baseline(key,now_level) : -1.f;
                                         if(entry.level.apply(vol,v,unmute,base))++changed;
                                         // A session created after startup can still have the
@@ -424,13 +580,17 @@ int set_mixer_volume(MixerSessions& owner,const std::vector<std::wstring>& names
     return changed;
 }
 
+#include "web_start.inc"
+#include "web_scrub.inc"
+
 // Windows only says a browser is playing, not which site. The Spotify (and Apple Music) web player always
 // names the song's album; a YouTube video or most other sites don't. So with player=auto a browser only
 // counts when what it plays has an album, and a YouTube tab isn't taken for the web player.
 bool has_album(GlobalSystemMediaTransportControlsSession const& s)
 {
     try {
-        const auto p = s.TryGetMediaPropertiesAsync().get();
+        const auto propsRequest = s.TryGetMediaPropertiesAsync();
+        const auto p = propsRequest ? propsRequest.get() : nullptr;
         return p && !p.AlbumTitle().empty();
     } catch (...) {
         return false;
@@ -459,7 +619,8 @@ std::shared_ptr<const std::vector<uint8_t>> read_thumbnail(GlobalSystemMediaTran
 }
 
 // Picks the player session for the target: its app first (unless player=browser), then a browser.
-GlobalSystemMediaTransportControlsSession pick(GlobalSystemMediaTransportControlsSessionManager const& mgr, int target, std::string_view player)
+GlobalSystemMediaTransportControlsSession pick(GlobalSystemMediaTransportControlsSessionManager const& mgr, int target, std::string_view player,
+                                                 tenet_media::Lookup& lookup)
 {
     GlobalSystemMediaTransportControlsSession app{nullptr}, browser{nullptr}, any_browser{nullptr};
     if (target == 4) {
@@ -486,18 +647,30 @@ GlobalSystemMediaTransportControlsSession pick(GlobalSystemMediaTransportControl
         return first;
     }
     if (target == 1 && radio_web::enabled()) {
+        using tenet_media::Lookup;
+        lookup=Lookup::invalid;
         if (!radio_web::valid(radio_web::bound.load())) return nullptr;
-        for (auto const& s : mgr.GetSessions()) {
+        const auto sessions=mgr.GetSessions();
+        if (!sessions) return nullptr;
+        for (auto const& s : sessions) {
+            if (!s) return nullptr;
             const std::wstring id{s.SourceAppUserModelId()};
             if (radio_web::session(id)) {
-                if (app) return nullptr;
+                if (app) {lookup=Lookup::ambiguous;return nullptr;}
                 app=s;
-            } else if (lower(id).find(L".musicprofile.") != std::wstring::npos) return nullptr;
+            } else if (lower(id).find(L".musicprofile.") != std::wstring::npos) {
+                lookup=Lookup::ambiguous;
+                return nullptr;
+            }
         }
+        lookup=app ? Lookup::selected : Lookup::absent;
         return app;
     }
     if (target < 1 || target > 3) return app;
-    for (auto const& s : mgr.GetSessions()) {
+    const auto sessions=mgr.GetSessions();
+    if(!sessions)return nullptr;
+    for (auto const& s : sessions) {
+        if(!s)continue;
         const std::wstring id{s.SourceAppUserModelId()};
         if (!app && is_app(target, id)) app = s;
         else if (is_browser(id) && !radio_web::session(id)) {
@@ -523,6 +696,7 @@ bool start_helper();
 void queue(LONG c)
 {
     std::lock_guard<std::mutex> lk(g_mu);
+    if (c == kCmdNext || c == kCmdPrev) ++g_tenet_generation;
     g_cmds.push_back(c);
 }
 
@@ -679,6 +853,8 @@ void run()
         return;
     }
     std::wstring last_key, last_aumid;
+    ArtWindow cover_window;
+    TrackArt track_art;
     unsigned song_id = 0;
     // Repeat (issue #57). Spotify accepts Windows' repeat-one request and then ignores it, so the
     // controller repeats the song itself: just before it ends, back to its start. Each jump is one
@@ -702,6 +878,9 @@ void run()
     ULONGLONG next_poll = 0;
     AppleWindowController apple;
     PlayerShuffle phoneShuffle;
+    WebStarter webStarter;
+    WebScrub webScrub;
+    TenetPlayer tenet;
     MixerSessions mixer;
     SpotifyMixerPause pause;
     std::uint64_t mixer_deadline = 0;
@@ -712,8 +891,10 @@ void run()
         [&]() { mixer.release_later(); },
         [&](bool play) {
             try {
-                for (auto const& s : mgr.GetSessions())
-                    if (apple_is_app(std::wstring{s.SourceAppUserModelId()})) {
+                const auto sessions=mgr.GetSessions();
+                if(!sessions)return;
+                for (auto const& s : sessions)
+                    if (s && apple_is_app(std::wstring{s.SourceAppUserModelId()})) {
                         if (play) s.TryPlayAsync().get(); else s.TryPauseAsync().get();
                         break;
                     }
@@ -727,6 +908,8 @@ void run()
         Sleep(GetTickCount64() < fast_scan_until ? 15 : 50);
         apple_music_tick();
         mixer.restore_due(GetTickCount64());
+        if(!g_in_helper)webStarter.poll(mgr,mixer,fast_scan_until,
+            cur_target==1 && cur_activation==g_selection.current() && you_paused);
         // A phone switch must have a real, warm target. Do the session enumeration
         // here, off the game thread, only while the phone is asking about players.
         const auto check_now=GetTickCount64();
@@ -734,7 +917,9 @@ void run()
             phone_scan_due=check_now+800;
             uint64_t mask=0;
             try{
-                for(const auto& candidate:mgr.GetSessions()){
+                const auto sessions=mgr.GetSessions();
+                if(sessions)for(const auto& candidate:sessions){
+                    if(!candidate)continue;
                     const std::wstring id{candidate.SourceAppUserModelId()};
                     const auto name=lower(id);
                     if(radio_web::session(id))mask|=2;
@@ -750,6 +935,8 @@ void run()
         const bool launch = SpotifySelection::launch(activation);
         // Leaving a player (other source, other app, or none): pause it and give it its volume back.
         if (activation != cur_activation) {
+            webScrub.reset();
+            tenet.invalidate();
             phoneShuffle.reset();
             our_pause_at = play_asked_at = 0;
             you_paused = seen_playing = false;
@@ -791,7 +978,7 @@ void run()
                             cmds.push_back(c == kCmdNext ? AppleWindowCmd::next : c == kCmdPrev ? AppleWindowCmd::prev : AppleWindowCmd::shuffle);
                     g_cmds.clear();
                 }
-                apple_window_step(apple, request.playing != 0, request.volume, g_seek_ms.exchange(0), cmds, apple_host);
+                apple_window_step(apple, request.playing != 0, request.volume, takeScrub(activation,song_id,false), cmds, apple_host);
                 std::lock_guard<std::mutex> lk(g_mu);
                 g_state.target = 2;
                 g_state.found = apple.state.found;
@@ -816,11 +1003,71 @@ void run()
             }
         }
         GlobalSystemMediaTransportControlsSession s{nullptr};
-        try { s = request.playing ? pick(mgr, target, player) : cur; } catch (...) {}
+        using tenet_media::Lookup;
+        Lookup lookup=Lookup::unknown;
+        try { s = request.playing ? pick(mgr, target, player,lookup) : cur; } catch (...) {}
+        ReceiptProbe probe;
+        const auto unchanged=[&] {
+            const auto& cmd=tenet.check.original;
+            return tenet.gap.current(tenet.check,GetTickCount64(),g_tenet_generation.load(),
+                g_selection.current(),song_id,
+                !g_quit && !g_in_helper && target==1 && activation==cmd.activation &&
+                !g_tenet_waiting.load() && !g_seek_ms.load() && tenet_native(g_playback.load()) &&
+                !you_paused && seen_playing && last_play==1 && vice_tenet::current_restore(cmd.serial) &&
+                radio_web::same_binding(tenet.binding,radio_web::bound.load()));
+        };
+        if (!s && cur && tenet.check.sent) {
+            const unsigned serial=tenet.check.original.serial;
+            if (lookup==Lookup::absent) {
+                std::lock_guard<std::mutex> lk(g_mu);
+                if (tenet.gap.begin(lookup,tenet.check,GetTickCount64(),unchanged() && g_cmds.empty()))
+                    probe.enter();
+            }
+            const char* result=lookup==Lookup::ambiguous ? "ambiguous" : lookup==Lookup::absent ?
+                "missing or outside retry window" : "enumeration or binding invalid";
+            unsigned tries=0;
+            if (probe.active) {
+                // Re-enumerate only an empty session list. Never use a cached
+                // session to control playback or reissue an accepted seek.
+                const auto began=GetTickCount64();
+                const auto quiet=[&]{
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    return unchanged() && g_cmds.empty() && !radio_web::launch.active();
+                };
+                Lookup previous=lookup;
+                while(const auto delay=tenet_media::Gap::delay(tries,previous,GetTickCount64(),
+                                                         began,tenet.check.sent,quiet())) {
+                    ++tries;
+                    Sleep(delay);
+                    result="interrupted";
+                    if(!quiet() || GetTickCount64()-began>150)break;
+                    Lookup second=Lookup::unknown;
+                    try {
+                        const auto observed=pick(mgr,target,player,second);
+                        previous=second;
+                        result=second==Lookup::absent?"still absent":second==Lookup::ambiguous?
+                            "ambiguous on recheck":"identity or binding changed";
+                        if (second==Lookup::selected && observed && observed==cur &&
+                            std::wstring(observed.SourceAppUserModelId())==last_aumid && quiet()) {
+                            // Normal metadata poll below validates the song and playback before publication.
+                            s=observed;
+                            next_poll=0;
+                            result="same session, awaiting fresh timeline";
+                        }
+                    } catch (...) {result="recheck unavailable";break;}
+                    if(previous!=Lookup::absent)break;
+                }
+            }
+            L("tenet: #%u accepted seek session gap at %llu ms, recheck %u, %s",serial,
+                (unsigned long long)(GetTickCount64()-tenet.check.sent),tries,result);
+        }
 
-        if (!s) {
+        std::wstring aumid;
+        if (!tenet_media::read_identity(s,aumid)) {
+            if (s && tenet.check.sent) L("tenet: player identity unavailable after selection");
             phoneShuffle.reset();
             if (cur) {
+                tenet.invalidate();
                 mixer.release_later();
                 cur=nullptr;
                 last_aumid.clear();
@@ -830,8 +1077,8 @@ void run()
             }
             if (!logged_none) {
                 logged_none = true;
-                L("media: no %s player is open (start the %s app, or play something in the web player)", kName[target],
-                  kName[target]);
+                if(target==1 && radio_web::enabled()) L("media: waiting for the dedicated YouTube Music session");
+                else L("media: no %s player is open (start the %s app, or play something in the web player)", kName[target],kName[target]);
             }
             if (!(target==1 && radio_web::enabled()) && SpotifySelection::should_launch(activation,request.playing != 0,launched) &&
                 activation==g_selection.current() && !g_quit) {
@@ -848,7 +1095,13 @@ void run()
             continue;
         }
         logged_none = false;
-        const std::wstring aumid{s.SourceAppUserModelId()};
+        if (target == 1 && !g_in_helper) {
+            const auto bound = radio_web::bound.load();
+            if (!cur || cur != s || aumid != last_aumid || !radio_web::same_binding(bound, tenet.binding)) {
+                tenet.invalidate();
+                tenet.binding = bound;
+            }
+        }
         if (aumid != last_aumid) {
             // Switched to another player of the same app (e.g. app -> browser): restore the old one.
             if (cur && !last_aumid.empty()) {
@@ -857,6 +1110,9 @@ void run()
             }
             our_pause_at = play_asked_at = 0;
             you_paused = seen_playing = false;
+            last_key.clear();
+            track_art={};cover_window={};
+            next_poll=0;
             last_aumid = aumid;
             pause = {};
             mixer_deadline = 0;
@@ -878,6 +1134,7 @@ void run()
         try {
             // Repeat: back to the start of the song (the Apple Music app moves by its own slider).
             const auto restart_song = [&](double len_s) {
+                tenet.invalidate();
                 rep_jump_at = GetTickCount64();
                 if (rep_left > 0 && --rep_left == 0) rep_on = false;   // its last repeat plays out
                 L("media: repeat: the song plays again (%s)", rep_on ? (rep_left < 0 ? "until stopped" : (std::to_string(rep_left) + " more").c_str()) : "last time");
@@ -892,7 +1149,7 @@ void run()
                     L("media: the player didn't go back to the start of the song");
             };
             const auto repeating = [&] { return rep_on && song_id == rep_song; };
-            if (activation == g_selection.current() && !g_quit) {
+            if (!probe.active && activation == g_selection.current() && !g_quit) {
                 // Volume first (Custom's volume and the distance fade when you're out of the car), so a player
                 // that is about to start never plays a moment at its old (full) mixer volume.
                 // Checked again a few times a second, not only when it changes: a paused player often has no
@@ -902,6 +1159,31 @@ void run()
                 const int want = request.playing ? 1 : 0;
                 const bool desktop = target == 1 && is_spotify_app(aumid);
                 const bool native = desktop && v == kSpotifyQuietVolume;
+                // Respect external pauses by default. A matching Play press
+                // re-enters the normal mixer-verified start path exactly once.
+                // It never bypasses the selected session or its volume guard.
+                if(want && phoneResumePending.load()){
+                    const auto owner=radio_web::bound.load();
+                    const bool web=owner.pid!=0;
+                    const bool match=!g_in_helper && target==1 && tenet_id(aumid,web) &&
+                        (!web || radio_web::valid(owner));
+                    bool ask=false;
+                    {
+                        std::lock_guard lk(g_mu);
+                        if(phoneResumePending.exchange(false)){
+                            const auto clock=GetTickCount64();
+                            ask=phoneResume.consume(clock,activation,song_id,owner.pid,owner.created,match &&
+                                activation==g_selection.current() && !g_quit && g_cmds.empty() &&
+                                g_state.current(web,clock) && g_state.target==1 && g_state.found &&
+                                !g_state.playing && g_state.song_id==song_id && !g_seek_ms.load() &&
+                                radio_web::same_binding(owner,radio_web::bound.load()));
+                        }
+                    }
+                    if(ask){
+                        you_paused=false;last_play=0;our_pause_at=play_asked_at=0;
+                        L("vice-phone: verified Play intent for %s",web?"YouTube Music":"Spotify");
+                    }
+                }
                 if (!native || !want) mixer_deadline = 0;
                 if (pause.release(request, desktop, you_paused)) mixer.release_later();
                 SpotifyMixerCheck check;
@@ -1004,7 +1286,12 @@ void run()
                 }
                 seen_playing = is_playing;
                 // Scrubbing.
-                if (const int ms = g_seek_ms.exchange(0)) {
+                const bool isRadioWeb=target==1 && !g_in_helper && radio_web::session(aumid);
+                if (const int ms = takeScrub(activation,song_id,isRadioWeb)) {
+                    if(isRadioWeb){
+                        webScrub.issue(s,activation,song_id,last_key,ms);
+                        next_poll=0;
+                    }else{
                     const auto tl = s.GetTimelineProperties();
                     const auto pb = s.GetPlaybackInfo();
                     if (!tl || !pb) {
@@ -1038,36 +1325,79 @@ void run()
                         else if (!s.TryChangePlaybackPositionAsync(target.count()).get())
                             L("media: this player doesn't allow scrubbing");
                     }
+                    }
                 }
             }
 
+            if (!probe.active && target == 1 && !g_in_helper && g_tenet_waiting.load())
+                tenet.process(mgr, s, aumid, song_id, activation, !you_paused && seen_playing && last_play == 1);
             // Song info and progress for the wheel (a few times a second).
             double restart_len = 0;
             if (GetTickCount64() >= next_poll) {
                 next_poll = GetTickCount64() + 200;
-                const auto props = s.TryGetMediaPropertiesAsync().get();
+                const auto propsRequest = s.TryGetMediaPropertiesAsync();
+                const auto props = propsRequest ? propsRequest.get() : nullptr;
                 const auto tl = s.GetTimelineProperties();
                 const auto pb = s.GetPlaybackInfo();
-                if (!props || !tl || !pb) continue;   // session going away: poll again in 200 ms
+                if (!props || !tl || !pb) {
+                    if (probe.active) {
+                        L("tenet: session gap, missing fresh timeline");
+                        tenet.invalidate();
+                    }
+                    continue;
+                }
+                const auto sampled = GetTickCount64();
                 const bool playing = pb.PlaybackStatus() == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing;
                 auto pos = tl.Position();
-                if (playing) pos += winrt::clock::now() - tl.LastUpdatedTime();
+                const auto updated = playing ? tl.LastUpdatedTime() : TenetPlayer::SourceTime{};
+                const auto observed = playing ? winrt::clock::now() : TenetPlayer::SourceTime{};
+                if (playing) pos += observed - updated;
+                const double duration_s = std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count();
                 std::wstring title{props.Title()}, artist{props.Artist()};
                 if (target == 2) apple_clean_artist(artist);
                 const int status = (int)pb.PlaybackStatus();
                 const bool song_changed = title + L"\n" + artist != last_key;
+                if (probe.active && (!unchanged() || !tenet.gap.same_track(tenet.check,
+                        s==cur,!song_changed,playing,duration_s))) {
+                    L("tenet: session gap, changed track, route, or playback");
+                    tenet.invalidate();
+                    next_poll=0;
+                    continue;
+                }
                 std::shared_ptr<const std::vector<uint8_t>> art;
-                if (song_changed) art = read_thumbnail(props);
+                // Follow a late cover without blocking native rewind/sync. Never
+                // retain the previous title's picture on a metadata-only change.
+                bool update_art=song_changed;
+                if(cover_window.due(sampled,song_changed,target==1 && !probe.active && !g_tenet_waiting.load())){
+                    art=read_thumbnail(props);
+                    update_art=track_art.sample(art,song_changed,target==1,cover_window.i);
+                    cover_window.sampled(sampled,bool(track_art.current),target==1);
+                }
                 if (song_changed || status != last_status) {
                     if (song_changed) ++song_id;
                     last_key = title + L"\n" + artist;
                     last_status = status;
                     static const char* const kStatus[] = {"closed", "opened", "changing", "stopped", "playing", "paused"};
-                    L("media: %s reports %s, song '%s', artist '%s', length %.0f s", kName[target],
+                    L("media: %s reports %s, song '%s', artist '%s', length %.0f s",
+                      target==1 && radio_web::session(aumid)?"YouTube Music":kName[target],
                       status >= 0 && status <= 5 ? kStatus[status] : "?", narrow(title).c_str(), narrow(artist).c_str(),
-                      std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count());
+                      duration_s);
                 }
+                const auto binding = radio_web::bound.load();
+                const bool web = radio_web::session(aumid);
+                if(web && target==1 && !g_in_helper)
+                    webScrub.report(song_id,sampled,playing,std::chrono::duration<double>(pos-tl.StartTime()).count(),
+                                    duration_s,updated,observed);
+                else webScrub.reset();
+                const bool nativePlayer = !g_in_helper && target == 1 && playing && !you_paused &&
+                    tenet_native(request) && activation == g_selection.current() && tenet_id(aumid, web) &&
+                    web == (binding.pid != 0) && radio_web::same_binding(binding, tenet.binding);
                 std::lock_guard<std::mutex> lk(g_mu);
+                g_state.tenet_session = nativePlayer ? g_tenet_generation.load() : 0;
+                g_state.tenet_sample_ms = nativePlayer ? sampled : 0;
+                g_state.tenet_web = nativePlayer && web;
+                g_state.player_web=web;
+                g_state.metadata_ms=sampled;
                 g_state.target = target;
                 g_state.found = true;
                 // The capturable desktop players: Spotify.exe, Apple Music, and TIDAL (its audio
@@ -1078,26 +1408,35 @@ void run()
                 g_state.playing = playing;
                 g_state.title = narrow(title);
                 g_state.artist = narrow(artist);
-                g_state.len_s = std::chrono::duration<double>(tl.EndTime() - tl.StartTime()).count();
+                g_state.len_s = duration_s > 0 ? duration_s : 0;
                 double at_s = std::chrono::duration<double>(pos - tl.StartTime()).count();
-                if (seek_hold_until > GetTickCount64()) at_s = seek_pos + (playing ? (GetTickCount64() - seek_tick) / 1000.0 : 0);
+                if (target == 2 && seek_hold_until > GetTickCount64()) at_s = seek_pos + (playing ? (GetTickCount64() - seek_tick) / 1000.0 : 0);
                 g_state.pos_s = std::clamp(at_s, 0.0, g_state.len_s);
                 g_state.song_id = song_id;
-                if (song_changed) g_state.art = std::move(art);
+                if (update_art) g_state.art = std::move(art);
                 if (rep_on && song_id != rep_song) {
                     rep_on = false;
                     L("media: repeat off (another song)");
-                } else if (rep_on && playing && g_state.len_s > 3 && at_s >= g_state.len_s - 1.2 &&
+                } else if (!probe.active && rep_on && playing && g_state.len_s > 3 && at_s >= g_state.len_s - 1.2 &&
                            GetTickCount64() - rep_jump_at > 3000) {
                     restart_len = g_state.len_s;   // about a second before the end: from the start again
                 }
                 g_state.repeat = rep_on;
+                // Publish a receipt only after this poll's position is available
+                // under g_mu. The listener can consume it on its next frame.
+                tenet.settle(sampled, song_id, nativePlayer, at_s, duration_s, updated, observed);
+                probe.refreshed = true;
             }
             if (restart_len > 0) restart_song(restart_len);   // outside the state lock: it waits on the player
         } catch (...) {
+            if (probe.active) {
+                L("tenet: session gap, fresh observation failed");
+                tenet.invalidate();
+            }
             // The player closed or is busy; try again next round.
         }
     }
+    if(webStarter.id)webStarter.clear(false,mgr);
     apple_window_leave(apple, apple_host);
     LockSetForegroundWindow(LSFW_UNLOCK);
     try {
@@ -1354,6 +1693,8 @@ void spotify_start(LogFn log, const SpotifyConfig& cfg)
                 std::lock_guard<std::mutex> state(g_mu);
                 g_state = {};
                 g_cmds.clear();
+                g_tenet_waiting = false;
+                ++g_tenet_generation;
                 g_phone_shuffle.clear();
                 g_seek_ms = 0;
             }
@@ -1381,10 +1722,53 @@ void spotify_stop()
 }
 
 void spotify_set_active(int target) { g_selection.select(target); }
-void spotify_set_playback(bool playing, float volume) { g_playback.store({playing ? 1u : 0u, volume}); }
+void spotify_set_playback(bool playing, float volume) {
+    const SpotifyPlayback v{playing ? 1u : 0u, volume};
+    if (tenet_native(g_playback.exchange(v)) != tenet_native(v)) ++g_tenet_generation;
+}
 void spotify_next() { queue(kCmdNext); }
 void spotify_prev() { queue(kCmdPrev); }
-void spotify_seek_by(int ms) { g_seek_ms += ms; }
+void spotify_phone_cancel_resume(){phoneResumePending=false;}
+void spotify_phone_resume(const SpotifyState& expected){
+    std::lock_guard lk(g_mu);
+    phoneResumePending=false;
+    const auto selection=g_selection.current();
+    const auto owner=radio_web::bound.load();
+    const bool web=owner.pid!=0;
+    const auto now=GetTickCount64();
+    if(g_in_helper || g_quit || !expected.song_id || !expected.metadata_ms || !g_state.metadata_ms ||
+       SpotifySelection::target(selection)!=1 || expected.target!=1 || g_state.target!=1 ||
+       !expected.found || !g_state.found || expected.playing || g_state.playing ||
+       !expected.current(web,now) || !g_state.current(web,now) || expected.song_id!=g_state.song_id ||
+       !g_cmds.empty() || g_seek_ms.load() || g_tenet_waiting.load())return;
+    phoneResume={selection,g_state.song_id,owner.pid,owner.created,now};
+    phoneResumePending=true;
+}
+void spotify_seek_by(int ms) {
+    if(!ms)return;
+    ++g_tenet_generation;
+    std::lock_guard lk(g_mu);
+    const auto binding=radio_web::bound.load();
+    const auto selection=g_selection.current();
+    const auto now=GetTickCount64();
+    const bool web=SpotifySelection::target(selection)==1 && binding.pid && !g_in_helper;
+    if(web && (!g_state.found || g_state.target!=1 || !g_state.current(true,now) || !g_state.song_id))
+        return;
+    if(g_seek_ms.load() && (scrubTicket.source!=selection || scrubTicket.song!=g_state.song_id ||
+        (web && !radio_web::same_binding(scrubTicket.owner,binding))))g_seek_ms=0;
+    scrubTicket={selection,g_state.song_id,now,web ? binding : radio_web::Binding{}};
+    g_seek_ms += ms;
+}
+bool spotify_tenet_seek(const SpotifyState& expected, int position_ms, unsigned serial) {
+    std::unique_lock<std::mutex> lk(g_mu, std::try_to_lock);
+    if (!lk || g_receipt_probe.load() || g_in_helper || g_quit || g_seek_ms.load() || !g_cmds.empty() ||
+        !tenet_native(g_playback.load())) return false;
+    if (!tenet_media::prepare(g_tenet_request, expected, g_state, position_ms, GetTickCount64(),
+                              g_selection.current(), g_tenet_generation.load(), radio_web::enabled())) return false;
+    g_tenet_request.serial = serial;
+    g_tenet_waiting = true;
+    return true;
+}
 int spotify_phone_shuffle(bool youtube){
     if(youtube!=radio_web::enabled() || GetTickCount64()>=radio_web::phone_scan_until.load())return -1;
     return PhoneShuffle::value(g_phone_shuffle.observed.load(),shuffle_key(),GetTickCount());

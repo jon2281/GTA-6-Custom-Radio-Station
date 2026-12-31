@@ -8,6 +8,7 @@
 #include <string>
 #include <vector>
 #include <windows.h>
+#include "nina_rotation.hpp"
 
 namespace fm::dj {
 struct Deck {
@@ -33,7 +34,8 @@ struct Deck {
 };
 struct Rotation {
     enum { Studio, Fennec, FennecAll, Returns, FennecReturns, Local };
-    std::array<Deck,Local+30> decks{};
+    enum { NinaLinks=Local+30, NinaReturns, DeckCount };
+    std::array<Deck,DeckCount> decks{};
     std::array<uint16_t,18> recent{};
     std::mt19937 rng;
     std::wstring path;
@@ -57,15 +59,15 @@ struct Rotation {
         extended=marker(dir+L"\\AfterHours\\bank.txt");
         // Guest recordings live separately from any imported original voice.
         extras=returns=0;
-        if(exists(dir+L"\\FennecLocal\\general-101.pcm")){
+        if(fm::dj::nina::available(dir,0)){
             wchar_t name[64];
             for(;extras<110;++extras){
                 swprintf_s(name,L"\\FennecLocal\\general-%03d.pcm",101+extras);
-                if(!exists(dir+name))break;
+                if(extras<14 ? !fm::dj::nina::available(dir,extras) : !exists(dir+name))break;
             }
             for(;returns<12;++returns){
                 swprintf_s(name,L"\\FennecLocal\\news-%03d.pcm",41+returns);
-                if(!exists(dir+name))break;
+                if(returns<4 ? !fm::dj::nina::available(dir,fm::dj::nina::News+returns) : !exists(dir+name))break;
             }
         }
         for(int i=1;i<=80;++i)if(studio_random(i))decks[Studio].add(i);
@@ -73,8 +75,8 @@ struct Rotation {
         // The included hosts need no legacy Fennec download. Distinct IDs
         // keep guest takes apart from the Studio and After Hours decks.
         nina=extras>=14 && returns>=4 &&
-             exists(dir+L"\\NinaEvents\\night-027.pcm") &&
-             exists(dir+L"\\NinaFavorites\\general-004.pcm");
+             fm::dj::nina::available(dir,fm::dj::nina::Night) &&
+             fm::dj::nina::available(dir,fm::dj::nina::Heart+3);
         if(nina)for(int i=301;i<=314;++i)decks[Studio].add(i);
         for(int i=1;i<=100+extras;++i){
             if(plausible_joke(i))decks[Fennec].add(i);
@@ -91,7 +93,21 @@ struct Rotation {
             if(extended){d.add(1031+i);d.add(1061+i);}
             if(desk)d.add(1091+i);
         }
+        for(int i=301;i<=314;++i)decks[NinaLinks].add(i);
+        for(int i=101;i<=104;++i)decks[NinaReturns].add(i);
         restore();
+    }
+    int nina_pick(bool after,int forced,bool event,bool favorite){
+        if(!nina)return 0;
+        if(forced>=1001 && forced<=1030)return pick(false,true,forced,true);
+        if(after)return -decks[NinaReturns].draw(rng);
+        if(favorite)return 2190; // a favourite must not consume a general link
+        const auto key=uint16_t(512+forced);
+        const bool context=event && fm::dj::nina::event(forced)>=0 &&
+            std::find(recent.begin(),recent.end(),key)==recent.end();
+        std::move(recent.begin()+1,recent.end(),recent.begin());
+        recent.back()=context ? key : 0;
+        return context ? forced : decks[NinaLinks].draw(rng);
     }
     int pick(bool after,bool studio,int forced,bool filter){
         if(forced>=1001 && forced<=1030)
@@ -124,6 +140,7 @@ struct Rotation {
         size_t offset=2+recent.size();
         auto restored=decks;
         for(auto& d:restored){
+            if(&d==&restored[NinaLinks] && offset==w.size())break; // pre-host v1 file
             if(offset+2>w.size())return;
             const size_t count=w[offset++],pos=w[offset++];
             if(pos>count || offset+count>w.size())return;

@@ -17,6 +17,8 @@ namespace fm {
 // Keep device identity separate: "A" may be a keyboard key or an Xbox button.
 struct ControlHint {
     std::string action,keyboard,buttons;
+    std::string pad_note{}; // applies only to the controller glyph
+    bool paired=false;
 };
 // SUB_Audio: the inventory list fades first. Its details stack (including
 // the playbar) and proxy prompts are children on entry, siblings on exit.
@@ -140,6 +142,9 @@ struct OverlayState {
     // "Now playing" card after skipping to another song: bottom left, above where the game shows the
     // vehicle's name. np_x = its left edge, np_y = its bottom edge (fractions of the screen).
     std::string np_title, np_artist;
+    bool np_wheel_live=false;
+    unsigned np_revision=0;
+    int np_source=-1;
     unsigned long long np_ms = 0;  // GetTickCount64() when it should show (0 = never)
     float np_hold_s = 4.0f;        // fully visible this long, then fades out over 0.5 s
     float np_x = 0.0165f, np_y = 0.695f;

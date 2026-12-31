@@ -158,7 +158,8 @@ struct Panel {
     bool pending_fill=false;
     uint64_t pending_until=0, generation=0, clear_gen=0, last_back=0, paused_since=0;
     const char *reason="idle";
-    bool fallback=false;
+    bool fallback=false,protectedSelect=false;
+    uint64_t unavailableSince=0;
     View view;
     std::string message;
     std::atomic<uint64_t> updated{0};
@@ -173,6 +174,7 @@ struct Panel {
     }
     void close(const char* why="shutdown"){
         reason=why; pending_until=0; pending_fill=false; paused_since=0;
+        unavailableSince=0;
         updated.store(0);
         if(opened && api.ctx && api.phone_overlay_set)
             api.phone_overlay_set(api.ctx,token,0,nullptr);
@@ -244,7 +246,36 @@ struct Panel {
         at=grid.focused_index;
         return Focus::ours;
     }
-    Action poll(bool allowed,unsigned pad,uint64_t now,bool focused=true){
+    // A screen can still name the app from the previous frame. Only claim
+    // the accept action when the currently visible grid independently says
+    // our enabled icon is selected. Never swallow Back or app navigation.
+    bool protectAccept(bool allowed,bool focused,unsigned pad) const{
+        if(!allowed || !focused || !tile || opened || !api.ctx ||
+           !api.phone_is_open || !api.phone_grid_snapshot || !api.phone_screen_state ||
+           !api.phone_call_state || (pad&(XINPUT_GAMEPAD_B|XINPUT_GAMEPAD_DPAD_LEFT|
+                XINPUT_GAMEPAD_DPAD_RIGHT|XINPUT_GAMEPAD_DPAD_DOWN|XINPUT_GAMEPAD_DPAD_UP)))return false;
+        int32_t open=0;
+        if(api.phone_is_open(api.ctx,&open)!=VISE_OK || !open)return false;
+        vise_gameui_phone_state_v1 s{};s.size=sizeof s;
+        if(api.phone_screen_state(api.ctx,&s)!=VISE_OK || !s.home_active || s.home_fill_active ||
+           s.overlay_token || s.native_overlay_busy ||
+           s.focused_app_kind==VISE_GAMEUI_PHONE_FOCUS_STOCK_APP ||
+           (s.focused_app_kind==VISE_GAMEUI_PHONE_FOCUS_VISE_APP && s.focused_app_id!=tile) ||
+           (s.focused_tile_id && s.focused_tile_id!=tile))return false;
+        vise_gameui_phone_grid_v1 g{};g.size=sizeof g;
+        if(api.phone_grid_snapshot(api.ctx,&g)!=VISE_OK || !g.inputs_enabled || g.focused_index<0 ||
+           g.count>VISE_GAMEUI_PHONE_HOME_MAX || uint32_t(g.focused_index)>=g.count ||
+           (s.focused_slot>=0 && s.focused_slot!=g.focused_index))return false;
+        const auto& icon=g.tiles[g.focused_index];
+        if(!icon.enabled || icon.app_id!=tile)return false;
+        vise_gameui_phone_app_v1 a{};
+        if(api.phone_selected_app && api.phone_selected_app(api.ctx,&a)==VISE_OK &&
+           (!a.custom || a.locked || a.id!=tile || int(a.slot)!=g.focused_index))return false;
+        vise_gameui_phone_call_info_t c{};c.size=sizeof c;
+        return api.phone_call_state(api.ctx,&c)==VISE_OK && !c.is_on_call &&
+            c.state!=VISE_GAMEUI_PHONE_CALL_RINGING && c.state!=VISE_GAMEUI_PHONE_CALL_CONNECTED;
+    }
+    Action poll(bool allowed,unsigned pad,uint64_t now,bool focused=true,bool transportOwned=false){
         if(!tile)return Action::none;
         // A held Shift must not swallow an independent controller or Enter tap.
         // Track releases even with the phone closed or the game unfocused.
@@ -256,17 +287,31 @@ struct Panel {
         select_prev=select;
         uint32_t event=0;
         const bool pressed=api.phone_app_poll(api.ctx,tile,&event)==VISE_OK && event==tile;
+        // Consume the physical edge and any paired tile pulse together.
+        if(transportOwned && !opened){pending_until=0;pending_fill=false;return Action::none;}
         if(!opened && !pressed && !edge && !pending_until)return Action::none;
         vise_gameui_phone_state_v1 s{};s.size=sizeof s;
         vise_gameui_phone_call_info_t call{};call.size=sizeof call;
         int32_t on=0;
-        if(!allowed || api.phone_is_open(api.ctx,&on)!=VISE_OK || !on ||
-           api.phone_screen_state(api.ctx,&s)!=VISE_OK || !s.home_active){
-            if(opened || pending_until || pressed)close(allowed?"phone closed":"menu or player unavailable");
+        const auto handset=allowed?api.phone_is_open(api.ctx,&on):VISE_ERR_UNAVAILABLE;
+        const auto state=handset==VISE_OK && on?api.phone_screen_state(api.ctx,&s):VISE_ERR_UNAVAILABLE;
+        if(!allowed || handset!=VISE_OK || !on || state!=VISE_OK || !s.home_active){
+            // A missed status sample is not a close. Allow a short gap on
+            // launch, without re-opening a dismissed phone or issuing input.
+            if(opened && allowed && focused && now>=launch && now-launch<=450 &&
+               (handset==VISE_ERR_UNAVAILABLE || (handset==VISE_OK && on && state==VISE_ERR_UNAVAILABLE))){
+                if(!unavailableSince)unavailableSince=now;
+                if(now>=unavailableSince && now-unavailableSince<85){keys={};return Action::none;}
+            }
+            if(opened || pending_until || pressed)close(!allowed?"menu or player unavailable":
+                handset!=VISE_OK?"phone status lost":!on?"handset lowered":
+                state!=VISE_OK?"home status lost":"left home");
             return Action::none;
         }
-        if(api.phone_call_state(api.ctx,&call)==VISE_OK && call.screen_registered &&
-           (call.is_on_call || call.state==VISE_GAMEUI_PHONE_CALL_RINGING)){
+        unavailableSince=0;
+        if(api.phone_call_state(api.ctx,&call)==VISE_OK &&
+           (call.is_on_call || call.state==VISE_GAMEUI_PHONE_CALL_RINGING ||
+            call.state==VISE_GAMEUI_PHONE_CALL_CONNECTED)){
             close("call");return Action::none;
         }
         const bool other=s.overlay_token && s.overlay_token!=token;

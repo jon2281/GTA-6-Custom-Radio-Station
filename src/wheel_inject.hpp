@@ -39,6 +39,8 @@ bool wheel_custom_built();
 bool wheel_station_on_wheel(uintptr_t station);
 // 0 = default donor logo, N = use the logo of wheel station N (1-based). Applies on next inject.
 void wheel_set_icon_slot(int slot);
+// Publish only to the visible Vice Air row. A negative slot closes the view.
+void wheel_refresh_player(int slot,uint64_t alias,uint64_t picture,uint64_t labels,uint64_t now,LogFn log);
 // Custom's wheel record uses this texture code (0 = as wheel_set_icon_slot says).
 void wheel_set_custom_logo_code(uint64_t code);
 // Empty the clone's copied track lists so the game plays nothing on Custom (default on).

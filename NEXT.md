@@ -1,61 +1,30 @@
-# Vice Air Radio · R5.5 Preview
+# Vice Air Radio R5.5 · Testing and roadmap
 
-[**Download R5.5 Preview · Windows x64**](https://github.com/jon2281/Vice-Air-Radio/releases/download/r5.5-preview/Vice-Air-Radio-5.5-Preview-Windows-x64.zip) &nbsp; <img src="https://raw.githubusercontent.com/jon2281/Vice-Air-Radio/download-counts/preview.svg" alt="R5.5 Preview Windows ZIP downloads" align="absmiddle">
+[Setup](README.md) · [Windows download](https://github.com/jon2281/Vice-Air-Radio/releases/download/r5.5/Vice-Air-Radio-5.5-Windows-x64.zip) · [Release notes](https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.5) · [Credits](CREDITS.md)
 
-[Release notes and checksum](https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.5-preview) · [Matching source](https://github.com/jon2281/GTA-6-Custom-Radio-Station/tree/preview/vice-air-r5.5) · [Credits](https://github.com/jon2281/GTA-6-Custom-Radio-Station/blob/preview/vice-air-r5.5/CREDITS.md) · [R5.4 guide](README.md)
+## In R5.5
 
-**R5.5 Preview** combines all 96 DJ Nina recordings in one radio installer. You can listen with Studio closed.
+One installer includes all 96 DJ Nina recordings, the phone player and the Windows station editor. Nina has three takes for each of 32 cues. The in-car mix is softer outside the vehicle. Player switching, YouTube Music startup and skip volume have been revised.
 
-| Radio | Nina recordings | Rewind |
+![Set up DJ Nina in three steps](docs/nina-drafts.svg)
+
+## What we checked
+
+- **In game** · Both music players showed a refreshed left-hand card. The phone title and artwork updated under Reminders. YouTube Music started from a queued song after a Spotify switch. Five changes across both players sounded even.
+- **In the ZIP** · 143 setup checks covered new installs, R5.4, the older radio add-on, upgrading from the R5.5 prerelease, keeping personal changes and recovering from interruptions. We replayed 141 of those checks through the extracted installer. All 96 recordings were unchanged from the prerelease.
+- **Offline** · 36 radio tests and 14 compatibility and playback checks. Studio’s writer is optional and can reuse local models. The private experiment that makes new recordings for the next session stays out of this release.
+
+## Known issues and next tests
+
+| Area | What to do today | What we’ll test next |
 | --- | --- | --- |
-| R5.5 | 96 in Setup | [5.3 plug-in](https://github.com/jon2281/Vice-Rewind/releases/tag/v5.3-preview) |
-| R5.4 | 28 plus 68 optional | [5.2 add-on](https://github.com/jon2281/Vice-Rewind-Source#music-and-dj-nina) |
+| Station artwork | Reopen the wheel if a tile lags behind. | Repeated skips while the wheel stays open. |
+| Browser playback | Sign in and press Play once if prompted. | Cold starts, manual pause, radio-off and source switching. |
+| Weazel News | Leave the station active through a bulletin. | A full return to music without a skip or interruption. |
+| AI writer | Use the included recordings or review drafts in Studio. | A fresh Windows install, CPU-only writing and additional GPUs. |
 
-Keep DJ Nina checked in R5.5 Setup. The 5.2 radio add-on belongs with R5.4 only.
+**Later ideas** · Saved playlists, player-specific likes and opt-in recording for a later drive. These are being explored. New writing stays in the Inbox.
 
-<picture>
-  <source media="(max-width: 680px)" srcset="docs/nina-drafts-mobile.svg">
-  <img src="docs/nina-drafts.svg" alt="Keep DJ Nina selected in Setup, choose the British host in Playback, and tune to Custom.">
-</picture>
+## Test setup
 
-## Getting started
-
-Close the game and launcher, back up your profile and extract the full ZIP. Run **Vice Air Setup.exe**, choose the folder with VISE enabled and select **Install or update**. Open **First drive.html** for the picture guide. We tested offline Story Mode in Vodka Continued 1.1.4 Legacy with VISE 1.2.1.
-
-## What’s new
-
-**Nina can host.** Open **Pause → Custom Radio Settings → Playback → DJ Nina & AI Desk** and enable **DJ Nina (British)** for recorded breaks. Fennec can still bring her in as a guest. Reports and spoken song names keep separate voices. The 96 takes cover 32 situations, including 12 rewind reactions with the matching Rewind mod.
-
-**A player under Reminders.** Use the phone’s home screen to pause, go back or skip. You keep your wallpaper. Spotify and YouTube Music can have separate wheel stations, and the controls list can show keyboard and controller prompts together.
-
-**Your stations.** Add a stream inside **Sources → Your sources** or with the Windows station editor. You choose when to play it.
-
-## What passed
-
-The driving checks used the development builds. We tested the final ZIPs separately after extraction. A clean-PC test is still on the list.
-
-| Check | Result |
-| --- | --- |
-| Player switch | Switching from Spotify started a queued YouTube Music track without a manual Play press. |
-| Volume | Both players sounded even during the skip test. The driver also heard softer music outside and a smooth return. |
-| Phone and wheel | The phone title and cover changed with the phone open in a recent test. The left card updated for both players. |
-| Nina | The D-pad changed both the draft number and text. Studio found the 4B and 27B writers already installed on the test PC. |
-| Installer | We tested a new setup, R5.4 upgrades, upgrades with the older Rewind pack, opting out and recovery after an interruption. |
-
-## What we’re fixing
-
-The square station tile can stay on the previous cover. Reopening the wheel refreshes it. We’re still checking the first beat after a quiet ending or a playback interruption.
-
-## Optional AI writer
-
-<p align="center"><img src="docs/writer-ready.png" width="500" alt="Studio has found existing Ollama writers and offers Use this writer without another download."></p>
-
-In this preview, open **Studio → ViceAirStudio.exe → Nina’s desk → Set up AI writer**. Choose **Use this writer** for an installed model, or approve a download. Start with 4B. Model detection passed on a PC with Ollama installed. A fresh Windows install is still on the test list. Ollama can use the CPU or a compatible GPU. Our separate Qwen voice renderer needs NVIDIA CUDA. [Hardware guide](https://github.com/jon2281/GTA-6-Custom-Radio-Station/blob/preview/vice-air-r5.5/Studio/README.md#hardware-recommendations)
-
-With **Draft after play** on, leave Studio running until the game closes. Review the Inbox, or highlight **Latest drafts** under Playback and press Left or Right. New text stays off air. All 96 recordings work without Ollama. The 12 rewind reactions need the matching Rewind mod in game.
-
-## Roadmap
-
-- **Next tests** · Try a cold browser start, manual pause and radio-off, repeat switches on both players, and hear the music return after an uninterrupted Weazel News bulletin.
-- **New PCs** · Check the optional writer installer, interrupted downloads, CPU-only writing and additional GPUs. Verify the radio controls on a fresh profile.
-- **Later** · Explore opt-in next-drive recordings, saved playlists and player-specific likes. Two experimental takes played clearly during development. Automatic recording stays separate from this preview.
+The development drive used offline Story Mode with Vodka Continued 1.1.4 Legacy and VISE 1.2.1. We checked the VISE 1.2.2 update offline. A clean-PC test and an in-game 1.2.2 run are still open.

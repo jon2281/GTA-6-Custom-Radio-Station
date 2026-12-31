@@ -108,12 +108,14 @@ public:
         return true;
     }
     enum class Result { idle, added, failed };
-    Result register_on_tick(bool exit_row=false) {
+    Result register_on_tick(bool exit_row=false,bool rewind_row=false) {
         if(!pending)return Result::idle;
         pending=false;
         static constexpr char label[]="Custom Radio Settings";
         static constexpr char exit_label[]="Exit Game";
-        const vise_str_view_t text = exit_row ? vise_str_view_t{exit_label,sizeof(exit_label)-1}
+        static constexpr char rewind_label[]="Rewind Settings";
+        const vise_str_view_t text = rewind_row ? vise_str_view_t{rewind_label,sizeof(rewind_label)-1}
+                                            : exit_row ? vise_str_view_t{exit_label,sizeof(exit_label)-1}
                                               : vise_str_view_t{label,sizeof(label)-1};
         // VISE_PAUSE_ENTRY_FLAG_TOP_LEVEL. The legacy SDK has no named flag.
         const Entry entry{sizeof(Entry),direct ? 1u : 0u,text,select,command,this};

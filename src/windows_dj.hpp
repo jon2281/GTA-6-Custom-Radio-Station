@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 #include <functional>
+#include <chrono>
 #include <windows.h>
 
 namespace fm::dj {
@@ -52,8 +53,23 @@ struct Schedule {
     std::string previous;
     double listening = 0, settled = 0, cooldown = 0;
     bool reaction = false;
-    void leave() { station = -1; previous.clear(); reaction = false; settled = 0; }
-    Break tick(int source, const std::string& identity, double dt, bool safe, int interval, int spacing) {
+    // A dedicated host is audible even on a long first track. Do not talk
+    // over pre-roll, dialogue, rewind, news or a series of cold-start skips.
+    bool welcomed=false;
+    double steady=0;
+    int first_source=-1;
+    std::string first_id;
+    bool welcome(bool nina,int source,const std::string& id,double dt,bool safe,int spacing){
+        if(welcomed)return false;
+        if(!nina || !safe || id.empty() || cooldown>0 || reaction || source!=first_source || id!=first_id){
+            steady=0;first_id=id;first_source=source;return false;
+        }
+        steady+=std::clamp(dt,0.,.25);
+        if(steady<8.)return false;
+        welcomed=true;cooldown=spacing;return true;
+    }
+    void leave() { steady=0;first_source=-1;first_id.clear();station = -1; previous.clear(); reaction = false; settled = 0; }
+    Break tick(int source, const std::string& identity, double dt, bool safe, int interval, int spacing, bool atTail=false) {
         if (source < 0) { leave(); return Break::none; }
         if (source != station) { leave(); station = source; previous = identity; }
         dt = std::clamp(dt, 0., 0.25);
@@ -67,9 +83,15 @@ struct Schedule {
             if (safe) { cooldown = spacing; return Break::reaction; }
             return Break::none;
         }
-        if (!changed || !safe || settled < 5.0 || cooldown > 0) return Break::none;
+        if (!safe || settled < 5.0 || cooldown > 0) return Break::none;
+        if (atTail && !changed && !identity.empty() && interval>0 && listening>=60.*interval) {
+            listening=0;
+            cooldown=spacing;
+            return Break::bulletin;
+        }
+        if (!changed) return Break::none;
         cooldown = spacing;
-        if (interval > 0 && listening >= 60.0 * interval) {
+        if (!atTail && interval > 0 && listening >= 60.0 * interval) {
             listening = 0;
             return Break::bulletin;
         }
@@ -92,8 +114,25 @@ class Host {
     int request = 0;
     bool event_take = false;
     bool favorite_take = false;
-    int previous_favorite = 0;
-    bool use_old_night = false;
+    nina::Order takes;
+    int loaded_take = 0;
+    std::atomic<int> completed_take{0},take_started{0},take_ended{0};
+    using Pick=std::function<int(bool,std::vector<int16_t>&)>;
+    Pick pick;
+    std::function<void()> markHeard;
+    std::atomic<bool> completed_pick{false};
+    void commit_take() {
+        if(completed_pick.exchange(false)&&markHeard){
+            try{markHeard();}catch(...){} // Retire only an uninterrupted, still-matching pick.
+        }
+        if(const int code=completed_take.exchange(0)){
+            try { takes.commit(code); } catch(...) {} // History failures must never stop playback.
+        }
+    }
+    bool nina_clip(int slot) {
+        loaded_take=takes.choose(slot,[&](int bank){return short_voice(nina::path(dir,slot,bank));});
+        return loaded_take!=0;
+    }
     int loaded_tag = 0; // Published by the loader when phase becomes ready.
     bool audition = false;
     std::atomic<int> started{0}, finished{0}, next_preview{0};
@@ -149,17 +188,15 @@ class Host {
     }
 
     bool load(int id,int voice) {
-        if(voice && ((id>=301 && id<=314) || (id<=-101 && id>=-104))){
-            const bool news=id<0;
-            wchar_t file[64];
-            if(news)swprintf_s(file,L"\\FennecLocal\\news-%03d.pcm",-id-60);
-            else swprintf_s(file,L"\\FennecLocal\\general-%03d.pcm",id-200);
-            if(short_voice(dir+file)){
-                if(id==314)loaded_tag=2;
+        if(const int slot=nina::guest(id,voice);slot>=0){
+            if(nina_clip(slot)){
+                if(slot==13 && nina::bank_of(loaded_take)==nina::Original)loaded_tag=2;
                 return true;
             }
-            return load(news?-1:2,voice);
+            if(voice==3)return false;
+            return load(id<0 ? (voice ? -1 : -1-((-id-1)%8)) : (voice ? 2 : 3),voice);
         }
+        if(voice==3 && (id<1001 || id>1120))return false;
         // News Desk IDs occupy separate slots, even if the optional bank is installed later.
         if(id>=1091 && id<=1120) {
             if(expanded && extra_clip(id-1091))return true;
@@ -202,22 +239,15 @@ class Host {
     // Worker only. These IDs are reserved by LocalDesk and excluded from
     // the random Fennec deck. No impact on speech timing or saved rotation.
     bool event_clip(int id) {
-        switch(id) {
-            case 1: case 27: case 36: case 70: case 98: break;
-            default: return false;
-        }
-        if(id==27 && !use_old_night && load_preview(4)){
-            loaded_tag=4; use_old_night=true; return true;
-        }
-        wchar_t path[48];
-        swprintf_s(path,L"\\NinaEvents\\general-%03d.pcm",id);
-        if(short_voice(dir+path)){
-            if(id==27)use_old_night=false;
+        const int slot=nina::event(id);
+        if(slot<0)return false;
+        const bool night=id==27 && takes.night_first();
+        if(!nina_clip(night?nina::Night:slot) && (id!=27 || !nina_clip(night?slot:nina::Night)))return false;
+        if(nina::bank_of(loaded_take)==nina::Original){
+            if(nina::slot_of(loaded_take)==nina::Night)loaded_tag=4;
             if(id==1)loaded_tag=3;
-            return true;
         }
-        if(id==27 && use_old_night && load_preview(4)){loaded_tag=4;return true;}
-        return false;
+        return true;
     }
     bool short_voice(const std::wstring& file){
         if(!read_pcm(file))return false;
@@ -232,44 +262,70 @@ class Host {
     bool favorite_clip(){
         // Sparse folder, independent of news, event and general numbering.
         // A single available clip sits out the following opportunity.
+        const int previous_favorite=takes.previous_favorite();
         for(int i=0;i<4;++i){
             const int slot=((previous_favorite ? previous_favorite : 3)+i)%4+1;
             if(slot==previous_favorite)continue;
-            wchar_t path[48];
-            swprintf_s(path,L"\\NinaFavorites\\general-%03d.pcm",slot);
-            if(short_voice(dir+path)){
-                previous_favorite=slot;
-                if(slot==4)loaded_tag=1;
+            if(nina_clip(nina::Heart+slot-1)){
+                if(slot==4 && nina::bank_of(loaded_take)==nina::Original)loaded_tag=1;
                 return true;
             }
         }
-        previous_favorite=0;
+        takes.sit_out();
         return false;
     }
     void work() {
         for (;;) {
             std::unique_lock<std::mutex> guard(lock);
-            changed.wait(guard,[this]{return stop || phase.load()==queued;});
-            if (stop) return;
+            const auto wake=[this]{return stop||phase.load()==queued||completed_pick.load();};
+            // A full custom take gets its receipt even if there is no later
+            // break. No mutex acquisition, file I/O or signal in the mixer.
+            const auto active=phase.load();
+            if((loaded_tag==2301||loaded_tag==2302)&&(active==ready||active==mixing))
+                changed.wait_for(guard,std::chrono::milliseconds(150),wake);
+            else changed.wait(guard,wake);
+            if(stop){guard.unlock();commit_take();return;}
+            if(phase.load()!=queued){
+                guard.unlock();commit_take();continue;
+            }
             const int id=request,voice=voice_id;
             const bool event=event_take;
             const bool favorite=favorite_take;
             phase=loading;
             guard.unlock();
+            commit_take();
             bool ok = false;
+            loaded_take=0;
             loaded_tag=0;
             audition=id>=2101 && id<=2104;
-            if(audition){
+            const bool rewind_line=id>=2201 && id<=2204;
+            if(pick && voice==3 && (rewind_line||(!event&&!favorite&&id>=301&&id<=314))){
+                try{
+                    int tag=pick(rewind_line,clip);
+                    if((tag==2301||tag==2302)&&clip.size()>4800&&clip.size()<=maximum){
+                        loaded_tag=tag;ok=true;
+                    }
+                }catch(...){} // Missing or invalid pick always falls through to the original clip.
+            }
+            if(ok){
+                // Pick loaded. Nothing enters the recorded-take history.
+            }else if(rewind_line){
+                try {
+                    ok=nina_clip(nina::Rewind+id-2201);
+                    if(ok)loaded_tag=id;
+                }catch(...){}
+            }else if(audition){
                 try {ok=load_preview(id-2100);} catch (...) {}
                 if(ok)loaded_tag=id-2100;
                 else next_preview=id==2104 ? 0 : id-2099;
             }else{
-                if(event)try {ok=event_clip(voice?studio_event(id):id);} catch (...) {}
+                if(event)try {ok=event_clip(voice==3 || !voice ? id : studio_event(id));} catch (...) {}
                 if(favorite)try {ok=favorite_clip();} catch (...) {}
+                if(!ok && voice==3 && (event || favorite))try{ok=load(rotation.nina_pick(false,0,false,false),3);}catch(...){}
                 if(!ok)try { ok=id==2000 ? render_song(song,artist,clip) : load(id,voice); } catch (...) {}
             }
             if (!ok) failure=id;
-            if(ok && !audition && id!=2000 && !cancel.load()){
+            if(ok && !rewind_line && !audition && id!=2000 && !cancel.load()){
                 try { rotation.save(); } catch (...) {} // never sacrifice audio for history
             }
             pos=0;
@@ -278,21 +334,23 @@ class Host {
         }
     }
 public:
-    bool start(const std::wstring& directory,int percent,unsigned seed) {
+    bool start(const std::wstring& directory,int percent,unsigned seed,Pick select={},std::function<void()> heard={}) {
         if (loader.joinable()) return false;
         dir=directory; stop=false;
+        pick=std::move(select);markHeard=std::move(heard);completed_pick=false;
         news_bank=dir+L"\\..\\..\\..\\scripts\\vice-air\\ViceAirNews.bank";
         FILE* pack=nullptr;uint32_t magic=0;
         expanded=!_wfopen_s(&pack,news_bank.c_str(),L"rb") && pack &&
                  fread(&magic,4,1,pack)==1 && magic==0x324E4156u;
         if(pack)fclose(pack);
-        try { rotation.init(dir,seed,expanded); } catch(...) {return false;}
+        try { rotation.init(dir,seed,expanded); takes.init(dir); } catch(...) {return false;}
         cancel=false;
         set_level(percent);
         FILE* legacy=nullptr;
         original=(!_wfopen_s(&legacy,(dir+L"\\..\\dj\\general-001.pcm").c_str(),L"rb") && legacy);
         if(legacy)fclose(legacy);
-        previous_favorite=0; use_old_night=false; started=0; finished=0; next_preview=0; failure=0;
+        completed_take=0; take_started=0; take_ended=0;
+        started=0; finished=0; next_preview=0; failure=0;
         try {loader=std::thread(&Host::work,this);} catch (...) {return false;}
         if(original && take_preview())next_preview=1;
         return true;
@@ -302,6 +360,7 @@ public:
         {std::lock_guard<std::mutex> guard(lock); stop=true;}
         changed.notify_one();
         loader.join();
+        commit_take();
         next_preview=0;
         phase=idle;
     }
@@ -323,7 +382,15 @@ public:
     int error() {return failure.exchange(0);}
     int started_clip() {return started.exchange(0);}
     int finished_clip() {return finished.exchange(0);}
+    int started_take() {return take_started.exchange(0);}
+    int finished_take() {return take_ended.exchange(0);}
     bool preview_pending() const {return next_preview.load()!=0;}
+    bool rewind_line(int slot,bool dedicated=false) {
+        if(slot<1 || slot>4 || !loader.joinable() || busy() || requested_level.load()<=0.f)return false;
+        std::lock_guard<std::mutex> guard(lock);
+        request=2200+slot; voice_id=dedicated?3:0; event_take=favorite_take=false;
+        cancel=false; phase=queued; changed.notify_one();return true;
+    }
     bool preview() {
         if(!loader.joinable() || busy() || requested_level.load()<=0.f)return false;
         const int tag=next_preview.load();
@@ -334,17 +401,19 @@ public:
         return true;
     }
     void set_level(int percent) {requested_level.store(std::clamp(percent,0,100)*.01f);}
-    int voice(int preference) const {return preference==0 && original ? 0 : preference==2 ? 2 : 1;}
+    int voice(int preference) const {return preference==3 && rotation.nina ? 3 : preference==0 && original ? 0 : preference==2 ? 2 : 1;}
     int speak(bool after,int preference=1,int forced=0,bool filter=true,bool local_event=false,bool favorite=false) {
         if(!loader.joinable() || busy() || requested_level.load()<=0.f) return 0;
         std::lock_guard<std::mutex> guard(lock);
         voice_id=voice(preference);
-        const int id=rotation.pick(after,voice_id!=0,forced,filter);
+        const int id=voice_id==3 ?
+            rotation.nina_pick(after,forced,local_event && filter,favorite && !local_event && !after && !forced && filter) :
+            rotation.pick(after,voice_id!=0,forced,filter);
         if(!id)return 0;
         request=id;
         // Suppressed requests become generic draws. Never override such draws.
         event_take=local_event && filter && !after && forced>0 && forced==id &&
-                   (voice_id==0 ? !plausible_joke(id) : rotation.nina && studio_event(id)!=0);
+                   (voice_id==3 ? nina::event(id)>=0 : voice_id==0 ? !plausible_joke(id) : rotation.nina && studio_event(id)!=0);
         favorite_take=favorite && !local_event && !after && !forced && filter && (voice_id==0 || rotation.nina);
         cancel=false;
         phase=queued;
@@ -365,12 +434,14 @@ public:
         if (state==ready) {
             if (cancel) {phase=idle;return false;}
             if(loaded_tag)started.store(loaded_tag);
+            if(loaded_take)take_started.store(loaded_take);
             phase=mixing;
             return true;
         }
         if (state!=mixing) return false;
         if (cancel && amount==0.f) {
             if(loaded_tag)finished.store(-loaded_tag);
+            if(loaded_take)take_ended.store(-loaded_take);
             phase=idle;return false;
         }
         return true;
@@ -391,6 +462,11 @@ public:
             // An interrupted audition gets another chance at the next safe break.
             if(audition && !abort)next_preview=loaded_tag==4 ? 0 : loaded_tag+1;
             if(loaded_tag)finished.store(abort ? -loaded_tag : loaded_tag);
+            if(!abort&&(loaded_tag==2301||loaded_tag==2302))completed_pick.store(true);
+            if(loaded_take){
+                if(!abort)completed_take.store(loaded_take);
+                take_ended.store(abort ? -loaded_take : loaded_take);
+            }
             phase=idle;return false;
         }
         return true;

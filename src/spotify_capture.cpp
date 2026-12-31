@@ -335,6 +335,7 @@ void run()
     ULONGLONG next_signal_log = 0;
     SpotifyCaptureScale scale;
     SpotifyResumeLevel spotify_level;
+    ULONGLONG next_level_log = 0;
     ULONGLONG retry_at = 0, vol_at = 0;
     float vol = -1.f;
     bool told_fail[5]{}, told_ok[5]{}, told_lost = false, told_loud = false;
@@ -459,7 +460,7 @@ void run()
                         });
                         worker_started=true;
                     } catch (...) {
-                        if(g_log)g_log("vice-air R5.4: mixer worker unavailable, using synchronous check");
+                        if(g_log)g_log("vice-air R5.5: mixer worker unavailable, using synchronous check");
                     }
                 }
                 ++client_generation;
@@ -589,6 +590,7 @@ void run()
             if (FAILED(hr)) { failed(); close(); break; }
             bool signal = false;
             bool fade_done = false;
+            double level_before = 0.0;
             pcm.assign((size_t)frames * 2, 0);
             if (data && !(flags & AUDCLNT_BUFFERFLAGS_SILENT) && vol > 0.f && vol <= 0.02f && frames) {
                 // Automatic level: Spotify's own volume slider and its loudness evening-out make it much
@@ -606,8 +608,9 @@ void run()
                 const double ms = sum / (double)pcm.size() / ((double)divisor * divisor);
                 signal = std::isfinite(ms) && ms > 1e-10;
                 if (target == 1) {
-                    spotify_level.observe(ms, frames, divisor != 1.f, kTargetRms);
-                    agc = spotify_level.gain;
+                    level_before = spotify_level.gain;
+                    spotify_level.observe(ms, frames, divisor != 1.f, kTargetRms, peak / (double)divisor);
+                    agc = spotify_level.output_gain;
                 } else if (signal && ms > 1e-6) {                                           // not a quiet gap
                     const double a = std::min(1.0, frames / (48000.0 * 4.0));
                     lvl_ms = lvl_ms < 0 ? ms : lvl_ms + (ms - lvl_ms) * a;
@@ -647,11 +650,11 @@ void run()
                     elapsed>100) {
                     cap_rate.gap();
                 } else if (cap_rate.add(frames, (double)qpc.QuadPart / (double)qpf.QuadPart) && g_log) {
-                    g_log("vice-air R5.4: %s rate estimate %u -> %u Hz (measured %u)",
+                    g_log("vice-air R5.5: %s rate estimate %u -> %u Hz (measured %u)",
                           target_name(target), prior, cap_rate.rate, cap_rate.measured);
                 }
                 if (target==1 && stamp>=scan_next && g_log) {
-                    g_log("vice-air R5.4: capture %s %u Hz, measured %u, longest packet gap %llu ms, gaps over 40 ms %u, mixer scan %llu ms, discontinuities %u, timestamp errors %u, background mixer %d, stale %u",
+                    g_log("vice-air R5.5: capture %s %u Hz, measured %u, longest packet gap %llu ms, gaps over 40 ms %u, mixer scan %llu ms, discontinuities %u, timestamp errors %u, background mixer %d, stale %u",
                           target_name(target),cap_rate.rate,cap_rate.measured,max_gap,behind,max_scan,
                           discontinuities,timestamp_errors,int(async_web),stale_scans);
                     stale_scans=0;
@@ -667,9 +670,15 @@ void run()
                 }
                 // One diagnostic per completed fade, outside the ring writer
                 // and the capture packet. These are gain factors, not dB SPL.
+                if (target == 1 && level_before > 1.25 * spotify_level.output_gain &&
+                    stamp >= next_level_log && g_log) {
+                    g_log("vice-air: %s reduced excess capture gain %.2fx -> %.2fx before output",
+                          target_name(target), level_before, spotify_level.output_gain);
+                    next_level_log = stamp + 5000;
+                }
                 if (fade_done && g_log)
                     g_log("vice-air: player lead-in gain %.2fx -> %.2fx after 200 ms",
-                          spotify_level.inherited, spotify_level.gain);
+                          spotify_level.inherited, spotify_level.output_gain);
                 if (target == 1 && signal && stamp >= next_signal_log && g_log) {
                     g_log("spotify: native PCM signal -> game feed (%u Hz stereo)", cap_rate.rate);
                     next_signal_log = stamp + 30000;

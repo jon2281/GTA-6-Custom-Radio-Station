@@ -31,7 +31,8 @@ struct Compositor {
                 bool ok=painter.raster(v,pixels);
                 lk.lock();
                 if(seq==session && !waiting){
-                    failed=!ok || pixels.size()!=690u*1206*4;
+                    const auto expected=v.homeStrip?size_t(stripWidth)*stripHeight*4:690u*1206*4;
+                    failed=!ok || pixels.size()!=expected;
                     if(!failed)completed.swap(pixels);
                 }
             }
@@ -48,7 +49,7 @@ struct Compositor {
     ~Compositor(){stop();}
     void send(const View& v){
         if(!thread.joinable())thread=std::thread([this]{run();});
-        {std::lock_guard<std::mutex> l(guard);next=v;waiting=true;}
+        {std::lock_guard<std::mutex> l(guard);++session;completed.clear();next=v;waiting=true;}
         wake.notify_one();
     }
     bool take(std::vector<uint8_t>& dst){
@@ -83,6 +84,7 @@ struct Handset {
     std::vector<uint8_t> bytes;
     bool upload(Panel& p,uint64_t now){
         if(bytes.empty() || now<again)return true;
+        if(bytes.size()!=690u*1206*4)return false; // a home strip must never become an app page
         static constexpr const char* names[]={"vice_air_p3_a","vice_air_p3_b","vice_air_p3_c"};
         const int use=(current+1)%3;
         auto& page=pages[use];

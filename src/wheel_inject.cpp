@@ -20,6 +20,7 @@
 // gets the Custom hash with its track lists cleared, so the game has nothing to play on it.
 
 #include "wheel_inject.hpp"
+#include "vice_wheel_redraw.hpp"
 #include "wheel_probe.hpp"
 #include "world_mix.hpp"
 
@@ -56,6 +57,8 @@ int g_icon_slot = -1;
 uint64_t g_custom_logo_code = 0;
 uint32_t g_label = 0xFD094486u;   // text label for Custom's name (set by the plugin)
 uint8_t* g_tab = nullptr;
+live::TileRecord g_tile_rows[kMaxExtraStations+1]{};
+live::WheelRedraw g_redraw;
 bool g_silence = true;
 // The stations of your own, more copies of the template, on the wheel after Custom ([1..n]).
 uint8_t* g_xst[kMaxExtraStations + 1] = {};
@@ -247,7 +250,7 @@ bool find_object(LogFn L)
 // Custom's own name/logo record in the wheel's UI table ({station hash, text label, logo, 0}).
 // The PS5 mod re-labelled the fd094486 (Thrillbilly) record instead; this appends a new one so
 // every existing record stays exactly as the game made it.
-void ui_record(LogFn L, uint32_t wheel, uint32_t hash, uint64_t own_logo, uint32_t label)
+void ui_record(LogFn L, uint32_t wheel, uint32_t hash, uint64_t own_logo, uint32_t label, int slot)
 {
     const uintptr_t tab = (uintptr_t)rq(g_obj + O_TAB);
     uint16_t cnt = 0, cap = 0;
@@ -293,8 +296,10 @@ void ui_record(LogFn L, uint32_t wheel, uint32_t hash, uint64_t own_logo, uint32
     if (cap > cnt && cap < 1024) {
         // Room in the game's own array: append in place.
         const uint16_t c1 = cnt + 1;
-        if (wr(tab + cnt * 0x18u, rec, sizeof rec) && wr(g_obj + O_TAB_CNT, &c1, 2))
+        if (wr(tab + cnt * 0x18u, rec, sizeof rec) && wr(g_obj + O_TAB_CNT, &c1, 2)) {
+            g_tile_rows[slot]={cnt,hash,label,logo};
             L("wheel: %08X ui record appended (%u, label %08X)", hash, cnt, label);
+        }
         return;
     }
     // Full: move the table to our own (larger) copy. The game's array is left allocated.
@@ -306,6 +311,7 @@ void ui_record(LogFn L, uint32_t wheel, uint32_t hash, uint64_t own_logo, uint32
     const uint16_t c1 = cnt + 1;
     bool ok = wr(g_obj + O_TAB, &nt, 8) && wr(g_obj + O_TAB_CNT, &c1, 2);
     if (ok && cap >= cnt && cap < 1024) { const uint16_t nc = c1; ok = wr(g_obj + O_TAB_CNT + 2, &nc, 2); }
+    if(ok)g_tile_rows[slot]={cnt,hash,label,logo};
     L("wheel: ui table moved to %p with a %08X record (label %08X) %s", g_tab, hash, label, ok ? "ok" : "FAILED");
 }
 
@@ -448,7 +454,7 @@ bool inject_extra(LogFn L, int i)
     ok = ok && wr(g_obj + O_CHANGE, &one, 1);
     if (!ok) { L("wheel: list write failed (station %d)", i); return false; }
     L("wheel: station %d (%08X) added to the wheel at slot %u (wheel now %u, total %u)", i, g_xhash[i], wheel, w1, c1);
-    ui_record(L, w1, g_xhash[i], g_xlogo[i], g_xown_labels ? g_xhash[i] : g_label);
+    ui_record(L, w1, g_xhash[i], g_xlogo[i], g_xown_labels ? g_xhash[i] : g_label, i);
     return true;
 }
 void inject_extras(LogFn L)
@@ -532,6 +538,48 @@ int wheel_station_room()
     const int by_wheel = (int)wheel_max_entries() - 23;
     return g_window_hooked.load() ? (std::min)(kMaxExtraStations, by_wheel) : kWheelStationsNoHook;
 }
+// Only the copy allocated by ui_record belongs to the radio plug-in.
+// The normal alias is still maintained by logo_off on every successful
+// picture bind, including while the wheel is closed. Never move stations,
+// touch the tuned station, or change a stock or third-party row here.
+static bool update_player_row(int slot,uint64_t alias,uint64_t before,uint64_t after,bool refresh)
+{
+    if(!g_built || !g_obj || !g_tab || slot<0 || slot>g_xn || !before || !after)return false;
+    const auto& row=g_tile_rows[slot];
+    if(!row.hash || row.hash!=(slot?g_xhash[slot]:kCustomHash))return false;
+    if(refresh && !station_on_wheel(wheel_native_station(slot)))return false;
+    if(rq(g_obj+O_TAB)!=reinterpret_cast<uintptr_t>(g_tab))return false;
+    uint16_t count=0;
+    if(!rd(g_obj+O_TAB_CNT,&count,sizeof(count)) ||
+       !row.matches(g_tab,count,0x4000u/24,before,alias))return false;
+    auto* image=reinterpret_cast<volatile LONG64*>(g_tab+row.index*24+8);
+    if(before!=after && uint64_t(InterlockedCompareExchange64(image,LONG64(after),LONG64(before)))!=before)return false;
+    if(!refresh)return true;
+    // Same change notification used when Vice Air first adds its rows.
+    // Publish only after committing both the VISE binding and image field.
+    const uint8_t changed=1;
+    if(rq(g_obj+O_TAB)==reinterpret_cast<uintptr_t>(g_tab) &&
+       wr(g_obj+O_CHANGE,&changed,sizeof(changed)))return true;
+    if(before!=after)InterlockedCompareExchange64(image,LONG64(before),LONG64(after));
+    return false;
+}
+
+void wheel_refresh_player(int slot,uint64_t alias,uint64_t picture,uint64_t labels,uint64_t now,LogFn log)
+{
+    using R=live::WheelRedraw::Result;
+    const int prior=g_redraw.shown.slot;
+    const auto result=g_redraw.tick({slot,alias,picture,labels},now,update_player_row);
+    if(!log)return;
+    if(result==R::declined){
+        log("vice-wheel: redraw declined for tile %d, keeping ordinary picture routing",prior);
+    }else if(result==R::art || result==R::labels || result==R::both){
+        log("vice-wheel: tile %d redraw requested (%s), wheel held",slot,
+            result==R::art?"cover":result==R::both?"cover and labels":"labels");
+    }else if(result==R::restored){
+        log("vice-wheel: tile %d returned to normal routing",prior);
+    }
+}
+
 void wheel_set_icon_slot(int slot) { g_icon_slot = slot; }
 void wheel_set_custom_logo_code(uint64_t code) { g_custom_logo_code = code; }
 void wheel_set_silence(bool on) { g_silence = on; }
@@ -651,7 +699,7 @@ bool wheel_inject(LogFn L)
     if (!ok) { L("wheel: list write failed"); return false; }
     L("wheel: Custom added to the wheel at slot %u (wheel now %u, total %u)", wheel, w1, c1);
     hexdump(L, "wheel: obj", g_obj + 0x960, 0x40);
-    ui_record(L, w1, kCustomHash, 0, g_label);
+    ui_record(L, w1, kCustomHash, 0, g_label, 0);
     inject_extras(L);
     return true;
 }

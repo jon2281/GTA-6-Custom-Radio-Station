@@ -48,12 +48,26 @@ private:
     } files,links,stations;
     std::vector<NativeRow> rows;
     std::array<std::vector<const Field*>,std::size(stock::tabs)> pages;   // one for each tab
-    enum class Page { root, library, item, remove, value, world, exit_confirm };
+    enum class Page { root, library, item, remove, value, world, exit_confirm, nina };
     Page page=Page::root;
     bool youtube=false;
     bool station_list=false;   // the Stations page
     bool source_list=false;    // the Your sources page (Music sources tab)
     std::vector<SourceRow> source_items;
+    std::vector<SourceRow> tune_items;
+    std::pair<std::string,LocalMove> stream_preview;
+    NinaOptions desk{};
+    NinaInbox inbox{};
+    size_t draft_index=0;
+    void read_drafts(const std::string& keep={});
+    void nina_draft_rows(int tab,bool inline_rows=false);
+    void choose_draft(const std::string& id,int value);
+    uint64_t desk_due=0;
+    void read_desk();
+    std::string desk_status()const;
+    void desk_shortcuts(int tab);
+    void nina_rows();
+    void nina_event(const std::string&,int);
     void source_rows();
     std::vector<int> station_kinds;                    // each line's StationRow::kind
     std::map<std::string,std::string> station_info;    // Actions::stations_info, read with the list
@@ -70,6 +84,8 @@ private:
     Library& lib_now(){return station_list?stations:youtube?links:files;}
     std::string return_id,focus_id;
     unsigned roots=0;
+    int library_window=128;
+    size_t source_start=0;
     void navigate(Page,std::string focus={});
     void back();
     void restore(const Field*,std::string);

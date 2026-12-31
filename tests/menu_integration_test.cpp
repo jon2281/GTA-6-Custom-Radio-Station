@@ -172,7 +172,65 @@ static int check_exit_request() {
     std::puts("PASS opt-in, invalid window rejection and normal close command on hidden test window");
     return 0;
 }
+#include "paired_prompts.inc"
+#include "vice_source_integration.inc"
+#include "nina_settings_checks.inc"
+#include "nina_linked_checks.inc"
 int wmain(int argc, wchar_t **argv) {
+    if(argc==3 && std::wstring(argv[1])==L"--check-linked-drafts")return check_live_drafts_read_only(argv[2]);
+    if(argc==4 && std::wstring(argv[1])==L"--check-nina-public")return check_nina_settings(argv[2],argv[3],true);
+    if(argc==4 && std::wstring(argv[1])==L"--check-nina-desk")return check_nina_settings(argv[2],argv[3]);
+    if(argc==3 && std::wstring(argv[1])==L"--check-live-sources")return vice_sources_profile(argv[2]);
+    if(argc==3 && std::wstring(argv[1])==L"--check-paired")return check_paired_prompts(argv[2]);
+    if(argc==2 && std::wstring(argv[1])==L"--check-nina-and-art"){
+        WheelSession wheel;
+        REQUIRE(!wheel.holds_picture(false,true));
+        REQUIRE(wheel.update(true,true,true,1000,1003,fm::WheelHud::shown));
+        REQUIRE(wheel.update(true,true,true,1010,1018,fm::WheelHud::shown));
+        REQUIRE(!wheel.update(true,true,true,1010,1145,fm::WheelHud::unknown));
+        REQUIRE(wheel.holds_picture(false,true));
+        REQUIRE(!wheel.holds_picture(false,false));
+        REQUIRE(!wheel.update(true,true,false,1010,1150,fm::WheelHud::unknown));
+        REQUIRE(!wheel.holds_picture(false,true));
+        std::puts("PASS held picture across a metadata gap without extending controls or release");
+        // Tuning to a live station must not wake up the configured default
+        // player while the last music app is winding down.
+        g_started_separate=true;g_spotify_station=5;g_moved_sources.insert(5);
+        g_cfg.dj_youtube_web=false;fm::radio_web::prefer=true;
+        g_cur_x=-1;g_x_live=false;
+        vice_follow_station();
+        REQUIRE(vice_web_player() && fm::radio_web::prefer.load());
+        g_cur_x=0;g_x_live=true;
+        vice_follow_station();
+        REQUIRE(vice_web_player() && fm::radio_web::prefer.load());
+        g_cfg.dj_youtube_web=true;fm::radio_web::prefer=false;
+        vice_follow_station();
+        REQUIRE(!vice_web_player() && !fm::radio_web::prefer.load());
+        g_cur_x=-1;g_x_live=false;g_moved_sources.clear();g_started_separate=false;
+        REQUIRE(vice_web_player());
+        std::puts("PASS browsing keeps the last Windows music session in separate mode");
+        const auto* voice=fm::menu::field("dj_voice");
+        const auto* cover=fm::menu::field("cover_art");
+        REQUIRE(voice && cover);
+        REQUIRE(voice->choices=="0|1|2|3" && voice->group=="Playback & volume");
+        REQUIRE(cover->label=="Show cover art" && cover->group=="Wheel & appearance");
+        REQUIRE(cover->tier==fm::menu::Tier::regular && !cover->restart);
+        REQUIRE(parse_config(kDefaultIni).cover_art);
+        std::string ini="dj_voice=1\r\ncover_art=1\r\ndj_youtube_web=1\r\n";
+        for(int v : {0,1,2,3,0,3}){
+            REQUIRE(fm::menu::valid(*voice,std::to_string(v)));
+            ini=fm::menu::edited(ini,"dj_voice",std::to_string(v));
+            for(int art : {0,1}){
+                ini=fm::menu::edited(ini,"cover_art",std::to_string(art));
+                const auto config=parse_config(ini);
+                REQUIRE(config.dj_voice==v && config.cover_art==bool(art));
+                REQUIRE(config.dj_youtube_web);
+            }
+        }
+        REQUIRE(!fm::menu::valid(*voice,"4"));
+        std::puts("PASS four host choices, cover on/off, YouTube Music selection retained");
+        return 0;
+    }
     if(argc==2 && std::wstring(argv[1])==L"--check-exit")return check_exit_request();
     // Unbuffered, so a crash still shows the last check that passed.
     std::setvbuf(stdout, nullptr, _IONBF, 0);

@@ -14,7 +14,11 @@ inline Car classify(bool game, bool virtualSource, bool forcedBridge, bool porta
     return outside && remembered?Car::outside:Car::none;
 }
 inline bool protectedRoute(Car car,int feed,bool web,bool usingGame,bool bridge) {
-    return feed==0 && car!=Car::none && web && usingGame && bridge;
+    // Both desktop players can start before the car's radio. A newly
+    // seated Spotify listener needs the same quiet start as RadioWeb.
+    // Keep the on-foot restart policy and portable player unchanged.
+    return feed==0 && usingGame && bridge &&
+           (car==Car::transition || (web && car==Car::outside));
 }
 inline bool mayPrime(bool seated,Car car,bool protectedCar) {
     return seated || (car==Car::outside && protectedCar);

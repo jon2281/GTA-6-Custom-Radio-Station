@@ -24,6 +24,17 @@ public:
         phase_ = freshSeatedCar ? Phase::waiting : Phase::idle;
         since_ = now;
     }
+    // Guard early decoder reads while the 360 ms cabin queue is filling.
+    // A fast ignition can bypass the local speaker entirely. In that case
+    // start the very same fade as soon as the native route takes ownership.
+    bool advance(bool eligible, bool bridge, bool priming, bool local, std::uint64_t now) {
+        if (!eligible || (bridge && phase_==Phase::fading)) clear();
+        if (!eligible) return false;
+        if (bridge && priming && !local && !waiting()) begin(true,now);
+        if (bridge || local || !waiting()) return false;
+        handoff(now);
+        return true;
+    }
     // Stay latched through the reader's >=90 ms readiness check even if
     // the game has already flipped its radio power flag.
     float speaker(float level, std::uint64_t now) const {
@@ -40,6 +51,7 @@ public:
     // Multiply the current dialogue/volume envelope. Never restore an old
     // gain over a phone call, a cutscene, or a new user volume.
     float powered(float envelope, std::uint64_t now) {
+        if (waiting()) return 0.f;
         if (phase_ != Phase::fading) return envelope;
         const auto elapsed = age(now);
         if (elapsed >= fade_ms) { clear(); return envelope; }

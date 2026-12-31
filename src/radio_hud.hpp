@@ -236,6 +236,9 @@ Cards layout(const OverlayState& s,float sw,float sh,bool controls,bool playing,
         float left=0,right=0;
         struct Line { Label action; float width=0; std::vector<Glyph> icons; std::vector<Label> joins; };
         std::vector<Line> lines;
+        const bool paired=std::all_of(s.controls.begin(),s.controls.end(),
+                                    [](const ControlHint& hint){return hint.paired;});
+        float keyCol=0,padCol=0,noteCol=0;
         for(const auto& hint:s.controls){
             Line line{};
             auto join=[&](const char* t){
@@ -254,7 +257,7 @@ Cards layout(const OverlayState& s,float sw,float sh,bool controls,bool playing,
             };
             if(!hint.keyboard.empty())glyph(true,hint.keyboard);
             if(!hint.buttons.empty()){
-                if(!line.icons.empty())join("/");
+                if(!paired && !line.icons.empty())join("/");
                 // Split only the formatted controller chord, never a keyboard "+".
                 for(size_t i=0;i<hint.buttons.size();){
                     const auto plus=hint.buttons.find(" + ",i), alt=hint.buttons.find(" / ",i);
@@ -264,8 +267,32 @@ Cards layout(const OverlayState& s,float sw,float sh,bool controls,bool playing,
                     join(j==plus?"+":"/");i=j+3;
                 }
             }
+            if(paired){
+                for(const auto& g:line.icons){
+                    float& col=g.keyboard?keyCol:padCol;
+                    col=std::max(col,g.w);
+                }
+                if(!hint.pad_note.empty()){
+                    auto note=fit(body,hint.pad_note,em*6.7f,.88f);
+                    noteCol=std::max(noteCol,note.width);
+                    line.joins.push_back(std::move(note));
+                }
+            }
             right=std::max(right,line.width);
             lines.push_back(std::move(line));
+        }
+        if(paired){
+            // Stable columns for the entire panel. A keyboard-only shortcut
+            // (e.g. repeat) stays in the key column even beside empty cells.
+            const float colGap=em*.54f;
+            const float padX=keyCol+colGap,noteX=padX+padCol+colGap;
+            right=noteCol>0?noteX+noteCol:padX+padCol;
+            for(auto& line:lines){
+                for(auto& g:line.icons)
+                    g.x=g.keyboard?.5f*(keyCol-g.w):padX+.5f*(padCol-g.w);
+                for(auto& note:line.joins)note.x=noteX;
+                line.width=right;
+            }
         }
         const float textLimit=std::min(sw*.18f,std::max(2*em,column-2*pad-gap-right));
         for(size_t i=0;i<lines.size();++i){

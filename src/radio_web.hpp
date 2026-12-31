@@ -55,28 +55,28 @@ inline Binding resolve(bool web) {
     // A closed window cannot authorize taking over another media session.
     return player.pid ? player : Binding{0xffffffffu,0};
 }
-inline bool owns(DWORD pid, Binding bound=radio_web::bound.load()) {
-    if(!pid || !valid(bound))return false;
-    if(pid==bound.pid)return true;
+inline bool owns(DWORD pid, Binding binding=radio_web::bound.load()) {
+    if(!pid || !valid(binding))return false;
+    if(pid==binding.pid)return true;
     HANDLE proc=OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION|SYNCHRONIZE,FALSE,pid);
     if(!proc)return false;
     std::uint64_t t=0;
-    const bool ok=WaitForSingleObject(proc,0)==WAIT_TIMEOUT && identity(proc,t) && t>=bound.created;
+    const bool ok=WaitForSingleObject(proc,0)==WAIT_TIMEOUT && identity(proc,t) && t>=binding.created;
     CloseHandle(proc);
     if(!ok)return false;
     struct Cache {Binding parent, audio;};
     static thread_local Cache last{};
-    if(last.parent.pid==bound.pid && last.parent.created==bound.created &&
+    if(last.parent.pid==binding.pid && last.parent.created==binding.created &&
         last.audio.pid==pid && last.audio.created==t)return true;
     HANDLE snapshot=CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS,0);
     if(snapshot==INVALID_HANDLE_VALUE)return false;
     PROCESSENTRY32W p{sizeof(p)};
     bool child=false;
     for(BOOL more=Process32FirstW(snapshot,&p); more; more=Process32NextW(snapshot,&p)) {
-        if(p.th32ProcessID==pid){child=p.th32ParentProcessID==bound.pid;break;}
+        if(p.th32ProcessID==pid){child=p.th32ParentProcessID==binding.pid;break;}
     }
     CloseHandle(snapshot);
-    if(child)last={bound,{pid,t}};
+    if(child)last={binding,{pid,t}};
     return child;
 }
 } // namespace fm::radio_web

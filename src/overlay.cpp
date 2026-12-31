@@ -5,6 +5,7 @@
 // Its own thread draws; the game tick only hands over the numbers with overlay_update().
 
 #include "overlay.hpp"
+#include "vice_live_card.hpp"
 #include "radio_hud.hpp"
 #include "hud_font.hpp"
 #include "logo_off.hpp"
@@ -468,6 +469,7 @@ void run()
     std::wstring lyfont_face;
     bool pvis = false, svis = false, nvis = false, lvis = false;
     std::string pkey, skey, nkey, lkey;
+    std::shared_ptr<const CoverImage> layerCover;
 
     Canvas canvas;
     HFONT font = nullptr;
@@ -566,8 +568,9 @@ void run()
         // "Now playing" card: np_hold_s, then a 0.5 s fade.
         float np_k = 0.f;
         if (s.np_ms && !s.np_title.empty()) {
-            const float age = (GetTickCount64() - s.np_ms) / 1000.f;
-            np_k = age < s.np_hold_s ? 1.f : std::max(0.f, 1.f - (age - s.np_hold_s) / 0.5f);
+            const auto stamp=GetTickCount64();
+            const float age=stamp>s.np_ms?(stamp-s.np_ms)/1000.f:0.f;
+            np_k=s.np_wheel_live?reveal:(age<s.np_hold_s?1.f:std::max(0.f,1.f-(age-s.np_hold_s)/.5f));
         }
         const bool ctl=ingame && pnl && pfont && opacity && s.wheel_open && !s.controls.empty();
         const bool playing=ingame && npw && np_k>0 && pfont && tfont;
@@ -598,6 +601,9 @@ void run()
         if (!playing) {
             if (nvis) { ShowWindow(npw, SW_HIDE); nvis = false; nkey.clear(); }
         } else {
+            // Keep a strong reference through presentation. A recycled memory
+            // address is not evidence that the player reused an album cover.
+            if(layerCover!=s.np_cover){nkey.clear();layerCover=s.np_cover;}
             panel(npw,ncanvas,cards.track,nkey,np_k);
             if (!nvis) {
                 SetWindowPos(npw, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW);
@@ -1018,7 +1024,9 @@ bool bridge_draw(const fm::UiBridge* b)
         if (fm::g_log && !said.exchange(true)) fm::g_log("radio HUD: VISE can't read the HUD's fonts here; the HUD uses its own windows");
         return false;
     }
+    static fm::live::CardFrames coverCanvas;
     if(fm::g_reload_fonts.exchange(false)){
+        coverCanvas.reset();
         g_font_times_px=g_font_ctl_px=g_font_np_px=0;
         g_bridge_game=nullptr;
         g_sc_ms=0;
@@ -1047,8 +1055,9 @@ bool bridge_draw(const fm::UiBridge* b)
     const bool ctl=reveal>0.f && s.wheel_open && !s.controls.empty();
     float np_k = 0.f;
     if (s.np_ms && !s.np_title.empty()) {
-        const float age = (GetTickCount64() - s.np_ms) / 1000.f;
-        np_k = age < s.np_hold_s ? 1.f : std::max(0.f, 1.f - (age - s.np_hold_s) / 0.5f);
+        const auto stamp=GetTickCount64();
+        const float age=stamp>s.np_ms?(stamp-s.np_ms)/1000.f:0.f;
+        np_k=s.np_wheel_live?reveal:(age<s.np_hold_s?1.f:std::max(0.f,1.f-(age-s.np_hold_s)/.5f));
     }
     if (!song && vol_k <= 0 && src_k <= 0 && !ctl && np_k <= 0) return true;
 
@@ -1157,26 +1166,21 @@ bool bridge_draw(const fm::UiBridge* b)
                         w=p->w*(h/(float)p->h);
                 return fm::hud::Size{w,h};
             });
+        bool drewCover=false;
         auto cover=[&](const fm::hud::Card& card,float fade){
             const fm::CoverImage* img=card.art;
             if(!img || img->w<=0 || img->h<=0 || card.art_w<1.f || card.art_h<1.f)return;
             if(b->size<offsetof(fm::UiBridge,draw_canvas)+sizeof(void*) || !b->create_canvas || !b->update_canvas || !b->draw_canvas)return;
-            static uint32_t canvas_id=0;
-            static const void* uploaded=nullptr;
-            static int cw=0,ch=0;
-            if(img->w!=cw || img->h!=ch){
-                if(canvas_id && b->destroy_canvas)b->destroy_canvas(b->ctx,canvas_id);
-                canvas_id=b->create_canvas(b->ctx,(uint32_t)img->w,(uint32_t)img->h);
-                cw=img->w;ch=img->h;uploaded=nullptr;
-            }
-            if(canvas_id && uploaded!=img){
-                if(b->update_canvas(b->ctx,canvas_id,img->rgba.data(),img->rgba.size(),(uint32_t)img->w*4))uploaded=img;
-            }
-            if(!canvas_id || uploaded!=img)return;
+            if(s.np_cover.get()!=img)return;
+            const bool canDestroy=b->size>=offsetof(fm::UiBridge,destroy_canvas)+sizeof(void*);
+            const auto stamp=GetTickCount64();
+            const auto canvas_id=coverCanvas.upload(b,s.np_cover,stamp,canDestroy);
+            if(!canvas_id)return;
             const float k=std::min(card.art_w/img->w,card.art_h/img->h);
             const float dw=img->w*k,dh=img->h*k;
-            b->draw_canvas(b->ctx,canvas_id,card.x+card.art_x+(card.art_w-dw)*.5f,
-                           card.y+card.art_y+(card.art_h-dh)*.5f,dw,dh,1,1,1,fade);
+            drewCover=b->draw_canvas(b->ctx,canvas_id,card.x+card.art_x+(card.art_w-dw)*.5f,
+                           card.y+card.art_y+(card.art_h-dh)*.5f,dw,dh,1,1,1,fade)!=0;
+            coverCanvas.drawn(b,drewCover,stamp,canDestroy);
         };
         auto panel=[&](const fm::hud::Card& card,float fade){
             for(const auto& box:card.boxes)
@@ -1204,7 +1208,22 @@ bool bridge_draw(const fm::UiBridge* b)
             for(const auto& g:card.glyphs)glyph(g,card.x,card.y,fade);
         };
         if(ctl)panel(cards.controls,reveal);
-        if(np_k>0)panel(cards.track,np_k);
+        if(np_k>0){
+            panel(cards.track,np_k);
+            // A renderer receipt is distinct from uploading the wheel alias.
+            // This cannot assert that the game sampled the phone's image.
+            static unsigned lastTrack=0;
+            static int lastSource=0;
+            static bool lastArt=false,active=false;
+            const bool sent=drewCover && s.np_cover;
+            if(s.np_wheel_live && fm::g_log &&
+               (!active || lastTrack!=s.np_revision || lastSource!=s.np_source || lastArt!=sent)){
+                lastTrack=s.np_revision;lastSource=s.np_source;lastArt=sent;
+                fm::g_log("vice-hud: wheel card submitted, source %d, track %u, %s, page %u",
+                    lastSource,lastTrack,sent?"cover":s.np_cover?"cover deferred":"text only",coverCanvas.front+1);
+            }
+            active=s.np_wheel_live;
+        }
         font=g_font_times;
     }
     if (src_k > 0) {

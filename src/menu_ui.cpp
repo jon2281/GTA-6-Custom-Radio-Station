@@ -283,6 +283,7 @@ static std::string named_choice(const Field &f, const std::string &s) {
         if (s == "0") return "Fennec";
         if (s == "1") return "Studio male";
         if (s == "2") return "Studio female";
+        if (s == "3") return "DJ Nina (British)";
     }
     if (f.key == "now_playing") {
         if (s == "0") return "Off";

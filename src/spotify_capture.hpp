@@ -54,15 +54,28 @@ struct SpotifyResumeLevel {
     unsigned lead_frames = 0;
     double lead_energy = 0.0;
     double inherited = 1.0;
+    // Rendering uses a separate ceiling so one isolated click cannot
+    // change the long-term volume of a quiet track.
+    double output_gain = 1.0;
+    unsigned surge_frames = 0;
+    double surge_energy = 0.0;
     void begin(bool same_player) {
         position = 0;
         if (!same_player) { mean_square = -1.0; gain = 1.0; }
         lead_frames = 0;
         lead_energy = 0.0;
-        inherited = gain;
+        inherited = output_gain = gain;
+        surge_frames = 0;
+        surge_energy = 0.0;
     }
-    void observe(double power, unsigned frames, bool stable, double target) {
-        if (!stable || !std::isfinite(power) || power <= 1e-6 || !frames) return;
+    void observe(double power, unsigned frames, bool stable, double target, double peak = 0.0) {
+        output_gain = gain;
+        if (!stable || !std::isfinite(power) || power <= 1e-6 || !frames ||
+            !std::isfinite(peak) || peak < 0.0 || !std::isfinite(target) || target <= 0.0) {
+            surge_frames = 0;
+            surge_energy = 0.0;
+            return;
+        }
         if (position < ramp_frames && inherited > 1.0 && gain > 1.0) {
             lead_energy += power * frames;
             lead_frames += frames;
@@ -84,6 +97,31 @@ struct SpotifyResumeLevel {
             gain = (std::min)(gain, wanted);
         } else {
             gain += (wanted - gain) * (std::min)(1.0, frames / (48000.0 * 1.5));
+        }
+        // The first real beat can arrive *after* the fade, even without
+        // a player restart. Catch it before rendering this stereo packet.
+        // Don't flatten normal accents or replace a user's own gain.
+        output_gain = gain;
+        if (gain > 1.0 && power * gain * gain > 4.0 * target * target) {
+            output_gain = (std::max)(1.0, target / std::sqrt(power));
+            surge_frames += frames;
+            surge_energy += power * frames;
+            // Only re-learn on 30 ms of continuous excess. One click
+            // receives the packet ceiling but not a multi-second duck.
+            if (surge_frames >= 1440) {
+                const double fresh = surge_energy / surge_frames;
+                gain = (std::min)(gain, (std::max)(1.0, target / std::sqrt(fresh)));
+                mean_square = (std::max)(mean_square, fresh);
+                output_gain = (std::min)(output_gain, gain);
+                surge_frames = 0;
+                surge_energy = 0.0;
+            }
+        } else {
+            surge_frames = 0;
+            surge_energy = 0.0;
+        }
+        if (output_gain > 1.0 && peak * output_gain > 1.1) {
+            output_gain = (std::max)(1.0, 1.0 / (std::max)(peak, 1e-9));
         }
     }
     float next(bool signal) {
@@ -117,6 +155,10 @@ struct SpotifyCaptureWatch {
     Failure reason = Failure::none;
     std::uint64_t last_signal = 0, last_read = 0;
     static constexpr std::uint64_t timeout = 6000;
+    // While the target is missing from Windows' media list, no PCM or
+    // decoder read can be expected. Start both timers on reacquisition.
+    // Do not clear a latched failure or reopen a failed device mid-song.
+    void session_absent() { last_signal = last_read = 0; }
     bool failed() const { return reason != Failure::none; }
     const char* why() const {
         switch (reason) {
