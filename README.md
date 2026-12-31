@@ -6,11 +6,13 @@
   <a href="https://github.com/jon2281/Vice-Air-Radio/releases/download/r5.5/Vice-Air-Radio-5.5-Windows-x64.zip"><strong>Download R5.5 for Windows x64</strong></a>
   &nbsp; <a href="https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.5"><img alt="Downloads of the R5.5 Windows ZIP" src="https://raw.githubusercontent.com/jon2281/Vice-Air-Radio/download-counts/windows.svg" align="absmiddle"></a>
 </p>
-<p align="center"><a href="#first-drive">Setup</a> · <a href="NEXT.md">What changed and what’s next</a> · <a href="https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.5">Release notes</a> · <a href="https://github.com/jon2281/Vice-Air-Radio/releases/download/r5.5/Vice-Air-Radio-5.5-SHA256SUMS.txt">SHA-256</a> · <a href="CREDITS.md">Credits</a></p>
+<p align="center"><a href="#first-drive">Setup</a> · <a href="NEXT.md">Roadmap</a> · <a href="https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.5">Release notes</a> · <a href="https://github.com/jon2281/Vice-Air-Radio/releases">All versions</a> · <a href="https://github.com/jon2281/Vice-Air-Radio/releases/download/r5.5/Vice-Air-Radio-5.5-SHA256SUMS.txt">SHA-256</a> · <a href="CREDITS.md">Credits</a></p>
 
 Built on [Custom Radio by kunaiss and contributors](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/tree/v2.0.0) and [GTA6-FM by mastersword64](https://github.com/mastersword64/GTA6-FM). [Credits and licenses](CREDITS.md) · [GPL-3.0-or-later](LICENSE)
 
 ## First drive
+
+**Updating VISE?** [Check the pause menu first](docs/pause-row.md). The optional Windows checker reads your installed files. VISE Manager handles updates.
 
 1. **Install the radio.** Back up your profile and close GTA and Vodka. Extract the entire ZIP outside the game. Open **Vice Air Setup.exe**, choose the launcher folder with VISE and select **Install or update**. Keep the DJ Nina box checked for all 96 recordings.
 2. **Pick a source.** In **Pause → Custom Radio Settings → Sources**, choose Spotify, YouTube Music, a live station or your files. Sign in to your player and queue a track. Tune to **Custom** in a car. With separate stations enabled, choose **Vice Air Spotify** or **Vice Air Music**.
@@ -65,7 +67,7 @@ Keep Studio and payload together. Select a cue and use **Listen** or **Compare v
 
 **Want music rewind?** Add only [Vice Rewind 5.3](https://github.com/jon2281/Vice-Rewind/releases/tag/v5.3). R5.5 already has the radio integration. Leave the older 5.2 radio add-on out.
 
-[Build from source](BUILD-VICE-AIR.md) · [What changed](CHANGES.md) · [Report a problem](https://github.com/jon2281/Vice-Air-Radio/issues) · [Release history](https://github.com/jon2281/Vice-Air-Radio/releases)
+[Build from source](BUILD-VICE-AIR.md) · [What changed](CHANGES.md) · [Report a problem](https://github.com/jon2281/Vice-Air-Radio/issues)
 
 ---
 
