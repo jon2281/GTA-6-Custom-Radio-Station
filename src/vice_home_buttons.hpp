@@ -3,6 +3,7 @@
 // controls with their own event names. No stock app id or command is reused.
 // PhoneKit's public UI component vocabulary is credited in NOTES-535.md.
 #include "../third_party/vicehook-ui/rbf.hpp"
+#include "vice_home_keys.hpp"
 namespace vicehome::buttons {
 using namespace va_rbf;
 inline constexpr char baseNav[]="NAV_FLAGS_RESTORE_FOCUS_ON_NAVIGABLE_NAV";
@@ -60,10 +61,35 @@ inline void button(Tokens& out,const char* name,const char* event){
     focusMark(out,"RECT_VA_Line",w-32,6,100,"VALIGN_BOTTOM");
     put(out,{close(),close()});
 }
+// Ask the existing UIImage to change its texture ID. Replacing the pixels
+// behind an unchanged name can leave a visible image holding an old texture.
+// For the integer-to-texture converter format see the PhoneKit references
+// in NOTES-5314.md. Only Vice Air's own four picture keys are addressable.
+inline void frameBinding(Tokens& out){
+    put(out,{open("BindingSet"),open("LinkRequests"),open("Item"),open("MemberPath")});
+    word(out,"PathType","PATH_LOCAL");word(out,"Path","TiledTextureId");
+    put(out,{close(),open("BindingSetup")});
+    word(out,"PathType","PATH_ABSOLUTE");word(out,"Path",fieldPath);
+    put(out,{close(),open("Converter",1),type("rage__fwuiIntHashString64DictionaryConversion"),open("Dictionary")});
+    for(unsigned k=0;k<4;++k){
+        const auto name=k?frameNames[k-1]:artName;
+        put(out,{open("Item",1),{kString,"key",std::to_string(k)},
+            {kData,{},std::string(name,strlen(name)+1)},close()});
+    }
+    put(out,{close(),close(),close(),close(),close()});
+}
+inline bool validFrameBinding(const Tokens& doc,size_t pos){
+    Tokens expected;
+    frameBinding(expected);
+    if(pos>=doc.size() || past(doc,pos)!=pos+expected.size())return false;
+    for(size_t i=0;i<expected.size();++i)if(doc[pos+i]!=expected[i])return false;
+    return true;
+}
 inline void contents(Tokens& out,const char* art){
     put(out,{open("Children"),open("Item",1),type("UIImage")});box(out,744,69,"HALIGN_CENTER");
     put(out,{open("SpecializedLayoutParams",1),type("rage__fwuiStretchParams")});
     word(out,"Stretch","FILL");out.push_back(close());
+    frameBinding(out);
     word(out,"Name",imageName);word(out,"TiledTextureId",art);out.push_back(close());
     // Keep the background out of the focus order. These are the only
     // children in the navigable stack. The outer container remains in row 3.

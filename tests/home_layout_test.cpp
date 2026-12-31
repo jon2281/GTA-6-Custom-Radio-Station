@@ -1,6 +1,7 @@
 // Construct small synthetic documents in the game's layout format, never
 // export game data. The same parser is compiled into the private plug-in.
 #include "vice_home_layout.hpp"
+#include "vice_home_geometry.hpp"
 #include <cassert>
 #include <iostream>
 #include <random>
@@ -66,6 +67,26 @@ void expectSafe(const Bytes& raw,bool ask=false){
             auto children=child(doc,n,"Children");
             const auto im=detail::named(doc,buttons::imageName);
             assert(detail::childOf(doc,children,im) && detail::value(doc,child(doc,im,"TiledTextureId"),artName));
+            // Native selector, independent of focus or notification data.
+            const auto links=child(doc,child(doc,im,"BindingSet"),"LinkRequests");
+            const auto link=child(doc,links,"Item");
+            const auto path=child(doc,link,"MemberPath"),source=child(doc,link,"BindingSetup");
+            assert(link && past(doc,link)==past(doc,links)-1);
+            assert(detail::value(doc,child(doc,path,"PathType"),"PATH_LOCAL"));
+            assert(detail::value(doc,child(doc,path,"Path"),"TiledTextureId"));
+            assert(detail::value(doc,child(doc,source,"PathType"),"PATH_ABSOLUTE"));
+            assert(detail::value(doc,child(doc,source,"Path"),std::string("ScriptDatastoreRoot.")+modelName+"."+fieldName));
+            const auto converter=child(doc,link,"Converter");
+            assert(doc[converter+1].value=="rage__fwuiIntHashString64DictionaryConversion");
+            const auto dict=child(doc,converter,"Dictionary");
+            auto item=child(doc,dict,"Item");
+            for(int k=0;k<4;k++){
+                assert(item && doc[item].name=="Item" && doc[item].value[4]==1);
+                assert(doc[item+1].type==kString && doc[item+1].name=="key" && doc[item+1].value==std::to_string(k));
+                assert(doc[item+2].type==kData && doc[item+2].value==std::string(k?frameNames[k-1]:artName)+'\0');
+                item=past(doc,item);
+            }
+            assert(item==past(doc,dict)-1);
             // The old generic panel passed selection simulations but only
             // Previous could be reached on the device. Verify the layout too.
             const auto stack=detail::named(doc,buttons::stackName);
@@ -121,7 +142,37 @@ void expectSafe(const Bytes& raw,bool ask=false){
     assert(before==raw);
 }
 }
+static void verifyCoordinates(){
+    Bytes edited;
+    bool active=false;
+    assert(prepare(home(84,false,2,4,false,false,true,buttons::baseNav),edited,true,&active)==Layout::installed && active);
+    auto m=measureRow(edited);
+    // An unknown or proportional viewport may not be guessed.
+    assert(m.fixed==15 && m.top()==168 && !m.exact());
+    Tokens v;assert(read(edited.data(),edited.size(),v));
+    auto grid=detail::named(v,"GRD_HomeScreenContent");
+    assert(grid);
+    Tokens size;buttons::box(size,864,1536,"HALIGN_CENTER");
+    v.insert(v.begin()+grid+2,size.begin(),size.end());
+    auto good=measureRow(write(v));assert(good.exact());
+    size_t rows=child(v,child(v,grid,"SpecializedLayoutParams"),"rows");
+    assert(rows);
+    size_t one=rows+1;one=past(v,one);one=past(v,one);
+    auto point=child(v,one,"type");
+    assert(point);
+    auto proportional=v;
+    proportional[point+1].value.assign("SIZING_TYPE_AUTO",sizeof("SIZING_TYPE_AUTO"));
+    assert(!measureRow(write(proportional)).exact());
+    auto row=detail::attribute(v,one,kFloat,"size");
+    assert(row);
+    double invalid=std::numeric_limits<double>::quiet_NaN();
+    std::memcpy(v[row].value.data(),&invalid,8);
+    assert(!measureRow(write(v)).exact());
+    std::puts("PASS retained handset only on an explicit fixed native row with finite margins");
+}
+
 int main(){
+    verifyCoordinates();
     Bytes out,raw=home();
     bool active=false;
     auto rich=home(84,false,2,4,false,false,true,buttons::baseNav);

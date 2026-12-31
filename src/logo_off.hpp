@@ -87,10 +87,20 @@ bool logo_pictures_failed();
 // logos[n] is station n's picture file (index 0, Custom, and empty ones: none). Returns the key per station
 // (0: none), or nothing when this VISE has no game UI pictures. A picture VISE can't take (all its picture places in
 // use) shows Custom's logo instead.
-std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::wstring>& logos);
+// The wheel index is one-based. Never use a folder's permanent ID here.
+enum class TilePlayer : uint8_t { none, spotify, youtube };
+constexpr TilePlayer tile_player(int media, bool web) {
+    return media!=1 ? TilePlayer::none : web ? TilePlayer::youtube : TilePlayer::spotify;
+}
+std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::wstring>& logos,
+                                             const std::vector<TilePlayer>& players={});
 // From the game's script thread, every tick: whether the off picture should show now. Does nothing until VISE's
 // game UI is there; checks 4 times a second.
-void logo_off_tick(double dt, bool off, const std::shared_ptr<const CoverImage>& cover={}, bool web=false);
+void logo_off_tick(double dt, bool off, const std::shared_ptr<const CoverImage>& cover={}, bool web=false,
+                   int extra=0, bool covers=true);
+// The last successful VISE assignment for a player station only.
+// Returns false for ordinary broadcasts and grouped stations.
+bool logo_player_frame(int slot,uint64_t& alias,uint64_t& frame);
 // At the end: gives the logo back to the game (best effort: VISE takes pictures back only on the script thread).
 void logo_off_stop();
 

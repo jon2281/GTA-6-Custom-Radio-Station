@@ -1,7 +1,9 @@
 // A user-selected RadioWeb song may be loaded before Chrome publishes a
 // media session. This single, narrow action runs on the media worker only.
-// No focus changes, global media buttons, URL reads, navigation or song picks.
+// No global media buttons, URL reads, navigation or song picks.
 #include "web_launch.hpp"
+#include <array>
+#include <bcrypt.h>
 #include <oleauto.h>
 #include <UIAutomation.h>
 #include <wrl/client.h>
@@ -103,7 +105,68 @@ Click startLoadedPlayer(Binding b,const std::function<bool()>& stillAllowed) noe
            !stillAllowed() || !label(group,vice_transport::playLabel) ||
            !label(button,vice_transport::playLabel) || !matchWindow(m.handle,b.pid))
             return Click::changed;
-        return SUCCEEDED(action->Invoke())?Click::sent:Click::unavailable;
+        // An unacknowledged invoke may still have reached Chrome. Do not retry it.
+        return SUCCEEDED(action->Invoke())?Click::sent:Click::declined;
     }catch(...){return Click::unavailable;}
+}
+// Only the installed copy of the RadioWeb helper shipped with this preview.
+// Never resolve a shortcut, a browser association, a command in PATH or a URL
+// from a playlist. Hold the file against replacement until CreateProcess.
+template<class Spawn>
+static Open openChecked(const std::function<bool()>& stillAllowed,Spawn spawn) noexcept {
+    try{
+        if(!stillAllowed())return Open::changed;
+        if(from_shortcut().pid)return Open::alreadyOpen;
+        wchar_t base[MAX_PATH]{};
+        const DWORD len=GetEnvironmentVariableW(L"LOCALAPPDATA",base,MAX_PATH);
+        if(len<3 || len>=MAX_PATH || base[1]!=L':' || base[2]!=L'\\')return Open::unavailable;
+        std::wstring folder=std::wstring(base)+L"\\RadioWeb";
+        std::wstring exe=folder+L"\\RadioWeb.exe";
+        // Keep a present legacy helper authoritative. A broken or changed
+        // installation must fail its validation, never silently switch copies.
+        if(GetFileAttributesW(exe.c_str())==INVALID_FILE_ATTRIBUTES){
+            const DWORD error=GetLastError();
+            if(error!=ERROR_FILE_NOT_FOUND && error!=ERROR_PATH_NOT_FOUND)return Open::unavailable;
+            folder=radioHelperFolder();
+            if(folder.empty())return Open::unavailable;
+            exe=folder+L"\\RadioWeb.exe";
+        }
+        if(exe.size()>=MAX_PATH)return Open::unavailable;
+        struct ReadLock {
+            HANDLE value;
+            ~ReadLock(){if(value!=INVALID_HANDLE_VALUE)CloseHandle(value);}
+        } file{CreateFileW(exe.c_str(),GENERIC_READ,FILE_SHARE_READ,nullptr,OPEN_EXISTING,
+                           FILE_FLAG_OPEN_REPARSE_POINT,nullptr)};
+        LARGE_INTEGER size{};
+        std::array<UCHAR,4608> contents{};
+        DWORD read=0;
+        BY_HANDLE_FILE_INFORMATION attr{};
+        if(file.value==INVALID_HANDLE_VALUE || GetFileType(file.value)!=FILE_TYPE_DISK ||
+           !GetFileInformationByHandle(file.value,&attr) ||
+           (attr.dwFileAttributes&(FILE_ATTRIBUTE_REPARSE_POINT|FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_OFFLINE)) ||
+           !GetFileSizeEx(file.value,&size) || size.QuadPart!=contents.size() ||
+           !ReadFile(file.value,contents.data(),DWORD(contents.size()),&read,nullptr) ||
+           read!=contents.size())return Open::unavailable;
+        constexpr std::array<UCHAR,32> known{
+            0x80,0x21,0x6c,0xb9,0x5b,0x2e,0x5e,0x16,0xdb,0x4d,0xd1,0xe7,0xa2,0x78,0xdf,0x90,
+            0x01,0x47,0x39,0x17,0xfb,0x94,0x71,0x86,0x4d,0xed,0x57,0xf3,0x82,0x38,0x16,0x7e};
+        std::array<UCHAR,32> hash{};
+        if(BCryptHash(BCRYPT_SHA256_ALG_HANDLE,nullptr,0,contents.data(),read,hash.data(),ULONG(hash.size()))<0 ||
+           hash!=known)return Open::unavailable;
+        if(from_shortcut().pid)return Open::alreadyOpen;
+        if(!stillAllowed())return Open::changed;
+        return spawn(exe,folder)?Open::started:Open::unavailable;
+    }catch(...){return Open::unavailable;}
+}
+Open openInstalledPlayer(const std::function<bool()>& stillAllowed) noexcept {
+    return openChecked(stillAllowed,[](const std::wstring& exe,const std::wstring& folder){
+        STARTUPINFOW si{};si.cb=sizeof si;si.dwFlags=STARTF_USESHOWWINDOW;si.wShowWindow=SW_SHOWNOACTIVATE;
+        PROCESS_INFORMATION proc{};
+        std::wstring cmd=L"\""+exe+L"\"";
+        if(!CreateProcessW(exe.c_str(),cmd.data(),nullptr,nullptr,FALSE,CREATE_DEFAULT_ERROR_MODE,
+                           nullptr,folder.c_str(),&si,&proc))return false;
+        CloseHandle(proc.hThread);CloseHandle(proc.hProcess);
+        return true;
+    });
 }
 } // namespace fm::radio_web

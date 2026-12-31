@@ -157,6 +157,7 @@ public:
         return own < 0 ? shuffle_.load() : own != 0;
     }
     int          station_index() const { return station_.load(); }
+    bool         live_broadcast() const { return is_stream(station_.load()); }
     bool         media_source(int i) const { return is_spotify(i); }
     int          media_target(int i) const { return i >= 0 && i < count() ? stations_[i].media : 0; }
     bool         youtube_car_source(int i) const { return i >= 0 && i < count() && stations_[i].youtube_car; }
@@ -177,7 +178,7 @@ public:
 
     // Now playing, from the file's tags (or the file name / stream title).
     // now_playing_seq() changes every time it changes, so callers can poll cheaply.
-    NowPlaying   now_playing() const;
+    NowPlaying   now_playing(unsigned* revision=nullptr) const;
     unsigned     now_playing_seq() const { return title_seq_.load(); }
 
 private:

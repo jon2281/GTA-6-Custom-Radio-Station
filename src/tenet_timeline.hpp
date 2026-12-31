@@ -1,4 +1,4 @@
-// Local Vice Air / Tenet test. This history contains timestamps, never audio, track names or paths.
+// Vice Air / Tenet-VI integration. This history contains timestamps, never audio, track names or paths.
 #pragma once
 #include <array>
 #include <cstdint>

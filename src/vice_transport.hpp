@@ -38,6 +38,24 @@ struct PauseReceipt {
     }
 };
 enum class Player { absent, pending, paused, playing, ambiguous };
+// Use one process launch, then bounded, read-only checks for a restored queue.
+// Never replay a Play command just because acknowledgement came back late.
+struct Startup {
+    Ms nextMarker=0, nextBar=0;
+    unsigned scans=0;
+    bool sent=false;
+    bool marker(Ms now){
+        if(now<nextMarker)return false;
+        nextMarker=now+125;
+        return true;
+    }
+    bool due(Ms now) const {return now>=nextBar;}
+    bool retry(Ms now,Ms started,bool cold){
+        if(now<started || now-started>=4500 || ++scans>=(cold?5u:3u))return false;
+        nextBar=now+450+150*scans;
+        return true;
+    }
+};
 enum class Step { wait, control, play, confirm, unavailable, ambiguous, timeout };
 struct Activation {
     Ms start=0;

@@ -8,10 +8,23 @@ struct MusicBubble {
     uint64_t blockAcceptUntil=0,nextFetch=0,nextButtonCheck=0,afterAction=0;
     bool listeners=false;
     vicebubble::Strip strip;
+    vicehome::FrameFeed feed;
+    void publishHome(const vise::game::NativeInvoker& inv,uint64_t now){
+        using Result=vicehome::FrameFeed::Result;
+        const auto out=feed.update(inv,strip.frames,strip.routed,
+            started && vicehome::selectable() && phone_theme.bubble && strip.id,now);
+        if(out==Result::routed)
+            logf("vice-home: native image selector %d confirmed for frame %llu, Home %s (script readback)",
+                int(feed.current),(unsigned long long)feed.revision,live?"open":"inactive");
+        else if(out==Result::alias)logf("vice-home: native image selector returned to default");
+        else if(out==Result::unavailable || out==Result::stale)
+            logf("vice-home: native image selector %s, keeping ordinary alias",
+                out==Result::stale?"unreadable":"unavailable");
+    }
     vicebubble::Keys keys;
     vicebubble::Shoulders shoulders;
     vicebubble::Identity previous;
-    std::string title;
+    std::string title,artist;
     std::shared_ptr<const fm::CoverImage> art;
     std::weak_ptr<const std::vector<uint8_t>> encoded;
     uint64_t artDeadline=0;
@@ -154,12 +167,23 @@ struct MusicBubble {
             const auto get=core?reinterpret_cast<vicehome::GetPrefix>(GetProcAddress(core,"vise_core_get_gameui_api")):nullptr;
             strip.configure(api,get);
             if(!strip.clear(api,now))return;
-            logf("vice-home: refresh path %s",strip.routed?"rotating native pictures":"direct image fallback");
+            logf("vice-home: link %s, refresh path %s",vicehome::fieldPath,strip.routed?"rotating native pictures":"direct image fallback");
             started=true;
             const bool ok=vicehome::start(phone_theme.transport);
             auto initial=vicehome::report();
             logf("vice-home: %s, %u resource reads before first picture",ok?"native picture ready":
                 "unsupported phone layout reader, home unchanged",initial.layouts);
+        }
+        if(strip.routed){
+            using S=vicehome::LiveFrames::State;
+            const auto retired=strip.frames.probe(api,now);
+            if(retired.state!=S::none && retired.state!=S::busy){
+                logf("vice-home: old frame %llu slot %u %s after %llu ms, %s",
+                    (unsigned long long)retired.serial,retired.slot,
+                    retired.state==S::free?"released":retired.state==S::held?"still busy":
+                    retired.state==S::lateFree?"released later":"release unavailable",
+                    (unsigned long long)retired.age,live?"Home active":"Home inactive");
+            }
         }
         const auto report=vicehome::report();
         if(report.count!=layouts){
@@ -196,6 +220,7 @@ struct MusicBubble {
         const bool check=!live || now>=probe || !fresh(now,shown);
         const bool explicitRow=dock && row!=Command::none;
         const bool interactive=vicehome::ready() && home.read(api,check || explicitRow,dock);
+        strip.inspectOld=interactive;
         if(!interactive || (check && (home.fill!=fill || home.clear!=clear))){
             disarm();observed=false;
         }
@@ -223,6 +248,8 @@ struct MusicBubble {
             const auto id=identity(m);
             if(id!=previous || title.empty()){
                 title=clean(m.title,72);
+                artist=clean(m.artist,64);
+                if(artist==title)artist.clear();
                 if(title.empty()){waitForPlayer(now,dock,true);if(!dock)probe=now+200;return;}
                 if(id.song!=previous.song || id.title!=previous.title || id.artist!=previous.artist ||
                    id.web!=previous.web || id.feed!=previous.feed || id.session!=previous.session)forgetArt();
@@ -242,8 +269,8 @@ struct MusicBubble {
         else if(!observed || (!input && !keys.holding && now>=keys.after))
             hint=g_last_input.keyboard?"K":xbox_names()?"RS":"R3";
         auto r=R::unavailable;
-        const bool old=strip.visible && strip.prepared && strip.caption==title && strip.dark==phone_theme.sunset && strip.hint==hint && strip.art==art;
-        try{r=strip.compose(api,phone_glass.worker,title,hint,phone_theme.sunset,now,art);}
+        const bool old=strip.visible && strip.prepared && strip.caption==title && strip.artist==artist && strip.dark==phone_theme.sunset && strip.hint==hint && strip.art==art;
+        try{r=strip.compose(api,phone_glass.worker,title,hint,phone_theme.sunset,now,art,artist);}
         catch(...){r=R::unavailable;}
         const bool stillCurrent=r==R::waiting && currentPicture && strip.visible && strip.failures<4;
         if(r!=R::ready && !stillCurrent){

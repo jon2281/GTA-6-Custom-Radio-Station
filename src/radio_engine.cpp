@@ -1048,12 +1048,13 @@ void RadioEngine::publish_title(const std::string& text, const std::string& song
     title_seq_++;
 }
 
-NowPlaying RadioEngine::now_playing() const
+NowPlaying RadioEngine::now_playing(unsigned* revision) const
 {
     NowPlaying n;
     {
         std::lock_guard<std::mutex> lk(title_mx_);
         n = np_;
+        if(revision)*revision=title_seq_.load();
     }
     if (const unsigned r = np_rate_.load()) {
         // ~300 ms of audio is queued in the device ahead of what is heard.
@@ -1208,7 +1209,7 @@ void RadioEngine::worker()
             if (parked_depth < 780) Sleep(10);
         }
         // Set the reader level before the first block is available. Only
-        // the first seated YouTube Music start can arm this fade.
+        // a fresh seated player start can arm this fade.
         const bool fade_in = resume && was_cabin && startup.waiting();
         if (fade_in) game_feed_set_spotify_gain(0.f, feed_);
         game_feed_end_parked(resume, feed_);
@@ -1230,6 +1231,9 @@ void RadioEngine::worker()
     const auto route_capture = [&](int app, float base, float envelope) {
         if (app != capture_target) {
             if (capture_target) spotcap_set(false, 0.f);
+            // Flush snapshots the previous reader level. Do not interpolate
+            // from a loud previous song into the silent ignition queue.
+            if (app==1 && envelope==0.f) game_feed_set_spotify_gain(0.f,feed_);
             game_feed_flush(feed_);
             capture_target = app;
             reported_reader = false;
@@ -1379,16 +1383,20 @@ void RadioEngine::worker()
             const auto car=fm::resume::context.load();
             const bool carBridge=fm::resume::protectedRoute(car,feed_,radio_web::enabled(),game_feed_.load(),bridge);
             const bool outsideStart=carBridge && car==fm::resume::Car::outside && !seated;
-            // Never carry an ignition adjustment into an exit, another
-            // player, a manual direct route or a parked speaker takeover.
-            if (!seated || !game_source || follow || media!=1 || !radio_web::enabled() ||
-                (bridge && !startup.waiting())) startup.clear();
+            const bool guardedEntry=carBridge && seated && car==fm::resume::Car::transition;
             if (play && media == 1) {
                 // An automatic pause flushes the old ring. Re-prime from
                 // fresh packets when returning on foot to this specific car.
                 ignition.update(step_at, bridge, fm::resume::mayPrime(seated,car,carBridge), game_source && !capture_watch.failed() &&
                     (!matched || sp.desktop_app) && !(capture_target == 1 && spotcap_failed(1)));
             }
+            // The two desktop players share feed 0. Stop on exit, source or
+            // mode change. Do not cancel the guard just because Spotify is
+            // selected, or when the car powers up during the 90 ms check.
+            const bool fastHandoff=startup.advance(game_source && seated && !follow && media==1 &&
+                feed_==0 && (!bridge || guardedEntry),bridge,guardedEntry && ignition.pending,
+                parked_reading,step_at);
+            if(fastHandoff && log_)log_("vice-air: quick ignition handed to game radio, fade %u ms",IgnitionLevel::fade_ms);
             // Reserve headers during native playback. Preparing the device
             // never reads PCM, writes, or counts as an active game reader.
             if (!follow && healthy && !parked_out.prepared() && (ignition.pending || (!bridge &&
@@ -1409,10 +1417,10 @@ void RadioEngine::worker()
                                         SpotifyParkedOutput::Start::fresh)) {
                         parked_reading=true;
                         cabin_playing=!outsideStart;
-                        startup.begin(cabin_playing && seated && carBridge &&
-                                      car==fm::resume::Car::transition,step_at);
+                        startup.begin(cabin_playing && guardedEntry,step_at);
                         if (log_ && startup.waiting())
-                            log_("vice-air: priming ignition silently, quiet fallback after %u ms", IgnitionLevel::wait_ms);
+                            log_("vice-air: priming ignition silently, quiet fallback after %u ms (%s)",
+                                IgnitionLevel::wait_ms,radio_web::enabled()?"YouTube Music":"Spotify");
                         parked_depth=depth;
                         reported_reader=false;
                         speaker_level={};

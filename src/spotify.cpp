@@ -103,7 +103,7 @@ bool tenet_id(const std::wstring& id, bool web) {
     return name == L"spotify.exe" || name == L"spotify" || name.find(L"spotifyab.spotifymusic_") == 0;
 }
 
-// Guard the entire controller iteration during the one observational retry.
+// Guard the entire controller iteration during the bounded observational retry.
 std::atomic<bool> g_receipt_probe{false};
 struct ReceiptProbe {
     bool active = false, refreshed = false;
@@ -854,7 +854,7 @@ void run()
     }
     std::wstring last_key, last_aumid;
     ArtWindow cover_window;
-    std::shared_ptr<const std::vector<uint8_t>> last_art;
+    TrackArt track_art;
     unsigned song_id = 0;
     // Repeat (issue #57). Spotify accepts Windows' repeat-one request and then ignores it, so the
     // controller repeats the song itself: just before it ends, back to its start. Each jump is one
@@ -908,7 +908,8 @@ void run()
         Sleep(GetTickCount64() < fast_scan_until ? 15 : 50);
         apple_music_tick();
         mixer.restore_due(GetTickCount64());
-        if(!g_in_helper)webStarter.poll(mgr,mixer,fast_scan_until);
+        if(!g_in_helper)webStarter.poll(mgr,mixer,fast_scan_until,
+            cur_target==1 && cur_activation==g_selection.current() && you_paused);
         // A phone switch must have a real, warm target. Do the session enumeration
         // here, off the game thread, only while the phone is asking about players.
         const auto check_now=GetTickCount64();
@@ -1024,28 +1025,41 @@ void run()
             }
             const char* result=lookup==Lookup::ambiguous ? "ambiguous" : lookup==Lookup::absent ?
                 "missing or outside retry window" : "enumeration or binding invalid";
+            unsigned tries=0;
             if (probe.active) {
-                // No game-thread wait, no new state or timestamp, no use of the cached player as a fallback.
-                Sleep(tenet_media::Gap::yield_ms);
-                result="interrupted";
-                if (unchanged()) {
+                // Re-enumerate only an empty session list. Never use a cached
+                // session to control playback or reissue an accepted seek.
+                const auto began=GetTickCount64();
+                const auto quiet=[&]{
+                    std::lock_guard<std::mutex> lk(g_mu);
+                    return unchanged() && g_cmds.empty() && !radio_web::launch.active();
+                };
+                Lookup previous=lookup;
+                while(const auto delay=tenet_media::Gap::delay(tries,previous,GetTickCount64(),
+                                                         began,tenet.check.sent,quiet())) {
+                    ++tries;
+                    Sleep(delay);
+                    result="interrupted";
+                    if(!quiet() || GetTickCount64()-began>150)break;
                     Lookup second=Lookup::unknown;
                     try {
                         const auto observed=pick(mgr,target,player,second);
+                        previous=second;
                         result=second==Lookup::absent?"still absent":second==Lookup::ambiguous?
                             "ambiguous on recheck":"identity or binding changed";
                         if (second==Lookup::selected && observed && observed==cur &&
-                            std::wstring(observed.SourceAppUserModelId())==last_aumid && unchanged()) {
+                            std::wstring(observed.SourceAppUserModelId())==last_aumid && quiet()) {
                             // Normal metadata poll below validates the song and playback before publication.
                             s=observed;
                             next_poll=0;
                             result="same session, awaiting fresh timeline";
                         }
-                    } catch (...) {result="recheck unavailable";}
+                    } catch (...) {result="recheck unavailable";break;}
+                    if(previous!=Lookup::absent)break;
                 }
             }
             L("tenet: #%u accepted seek session gap at %llu ms, recheck %u, %s",serial,
-                (unsigned long long)(GetTickCount64()-tenet.check.sent),unsigned(probe.active),result);
+                (unsigned long long)(GetTickCount64()-tenet.check.sent),tries,result);
         }
 
         std::wstring aumid;
@@ -1063,8 +1077,8 @@ void run()
             }
             if (!logged_none) {
                 logged_none = true;
-                L("media: no %s player is open (start the %s app, or play something in the web player)", kName[target],
-                  kName[target]);
+                if(target==1 && radio_web::enabled()) L("media: waiting for the dedicated YouTube Music session");
+                else L("media: no %s player is open (start the %s app, or play something in the web player)", kName[target],kName[target]);
             }
             if (!(target==1 && radio_web::enabled()) && SpotifySelection::should_launch(activation,request.playing != 0,launched) &&
                 activation==g_selection.current() && !g_quit) {
@@ -1097,7 +1111,7 @@ void run()
             our_pause_at = play_asked_at = 0;
             you_paused = seen_playing = false;
             last_key.clear();
-            last_art.reset();
+            track_art={};cover_window={};
             next_poll=0;
             last_aumid = aumid;
             pause = {};
@@ -1356,12 +1370,8 @@ void run()
                 bool update_art=song_changed;
                 if(cover_window.due(sampled,song_changed,target==1 && !probe.active && !g_tenet_waiting.load())){
                     art=read_thumbnail(props);
-                    // A fast skip can briefly return the last cover under a
-                    // new title. Wait one sample to confirm a repeated image.
-                    if(song_changed && target==1 && last_art && art && *last_art==*art)art.reset();
-                    cover_window.sampled(sampled,bool(art),target==1 && radio_web::session(aumid));
-                    if(!song_changed && art && (!last_art || *art!=*last_art))update_art=true;
-                    if(update_art)last_art=art;
+                    update_art=track_art.sample(art,song_changed,target==1,cover_window.i);
+                    cover_window.sampled(sampled,bool(track_art.current),target==1);
                 }
                 if (song_changed || status != last_status) {
                     if (song_changed) ++song_id;

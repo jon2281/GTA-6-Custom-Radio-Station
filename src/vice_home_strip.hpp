@@ -17,13 +17,13 @@ struct Strip {
     enum class Result { ready, waiting, unavailable };
     uint64_t id=0,retry=0,nextTitle=0;
     vicehome::LiveFrames frames;
-    bool routed=false;
+    bool routed=false,inspectOld=false;
     void configure(const vise_gameui_api_v1& a,vicehome::GetPrefix get){
         if(!id && supported(a) && !frames.attempted)
             frames.configure(a,vicehome::gameKey(get,a.ctx),vicehome::artName);
     }
     bool busy=false,visible=false,dark=false,prepared=false;
-    std::string caption,hint;
+    std::string caption,hint,artist;
     std::shared_ptr<const fm::CoverImage> art;
     std::vector<uint8_t> bytes;
     unsigned failures=0;
@@ -35,7 +35,7 @@ struct Strip {
         if(!supported(a) || now<retry || !p)return false;
         uint64_t key=0;
         using ResultCode=vicehome::LiveFrames::Result;
-        switch(frames.show(a,p,vicephone::stripWidth,vicephone::stripHeight,size,now,key)){
+        switch(frames.show(a,p,vicephone::stripWidth,vicephone::stripHeight,size,now,key,inspectOld)){
         case ResultCode::ok:
             routed=true;id=key;retry=0;failures=0;return true;
         case ResultCode::busy:
@@ -66,28 +66,29 @@ struct Strip {
         busy=prepared=false;bytes.clear();
     }
     template<class Worker> void suspend(const vise_gameui_api_v1& a,Worker& w,uint64_t now){
-        cancel(w);caption.clear();hint.clear();art.reset();
+        cancel(w);caption.clear();hint.clear();artist.clear();art.reset();
         if(visible)clear(a,now);
     }
     template<class Worker> void stop(const vise_gameui_api_v1& a,Worker& w){
         cancel(w);
         if(id && !routed && supported(a))a.picture_release(a.ctx,id);
         frames.release(a);frames={};routed=false;
-        id=retry=nextTitle=0;visible=false;art.reset();caption.clear();hint.clear();failures=0;
+        id=retry=nextTitle=0;visible=false;art.reset();caption.clear();hint.clear();artist.clear();failures=0;
     }
     template<class Worker> Result compose(const vise_gameui_api_v1& a,Worker& w,
                                     const std::string& title,const char* key,bool sunset,uint64_t now,
-                                    const std::shared_ptr<const fm::CoverImage>& cover={}){
+                                    const std::shared_ptr<const fm::CoverImage>& cover={},
+                                    const std::string& by={}){
         if(!supported(a) || !id || title.empty())return Result::unavailable;
-        if(caption!=title || hint!=key || dark!=sunset || cover!=art){
+        if(caption!=title || artist!=by || hint!=key || dark!=sunset || cover!=art){
             cancel(w);
-            caption=title;hint=key;dark=sunset;art=cover;
+            caption=title;artist=by;hint=key;dark=sunset;art=cover;
         }
         if(prepared && visible)return Result::ready;
         if(now<retry || now<nextTitle)return Result::waiting;
         if(!busy && bytes.empty()){
             vicephone::View v;
-            v.homeStrip=v.playing=true;v.title=caption;v.sunset=dark;v.note=hint;v.cover=art;
+            v.homeStrip=v.playing=true;v.title=caption;v.artist=artist;v.sunset=dark;v.note=hint;v.cover=art;
             w.send(v);busy=true;
         }
         if(busy){

@@ -95,7 +95,7 @@ static void apply_live_option(const fm::menu::Field& f) {
         fm::yt_set_preload(g_cfg.yt_preload,g_cfg.yt_preload_songs,g_cfg.yt_preload_mb);
     apply_spotify_option(f.key);
     if (f.key == "wheel_text" || f.key == "song_max_chars")
-        g_song_seq = ~0u;
+        g_wheel_labels = {};
     if (f.key == "volume") {
         volume_saves.custom={};
         g_engine.change_volume(g_cfg.volume - g_engine.volume());
@@ -349,6 +349,34 @@ void setup_radio_menu() {
     auto &a = g_menu.act;
     g_menu_transport.store(0);
     a.transport=queue_menu_transport;
+    a.nina_browse=[](unsigned index,unsigned count){
+        logf("vice-desk: browsing draft %u/%u",index,count);
+    };
+    a.nina_inbox=[](){
+        auto inbox=vice_air_desk::drafts::browse(vice_air_desk::registration(),true);
+        logf("vice-desk: drafts read, %u recent, %u total, status %s",
+             unsigned(inbox.fresh),unsigned(inbox.entries.size()),inbox.note.empty()?"ok":"notice");
+        return inbox;
+    };
+    // This build reads the local inbox and uses the included recordings on air.
+    a.nina_read=[](){
+        const auto current=vice_air_desk::Bridge{vice_air_desk::registration()}.read();
+        static fm::menu::NinaOptions last{};
+        static bool first=true;
+        if(first || current!=last){
+            const auto s=current.studio;
+            logf("vice-desk: link %s, local %s, after %s, writer %s, studio %s",
+                current.linked?"ready":"missing",current.local?"on":"off",
+                current.local&&current.after?"on":"off",current.large?"27B":"4B",
+                !current.linked?"unlinked":s==fm::menu::StudioState::open?"open":
+                s==fm::menu::StudioState::closed?"closed":"unknown");
+            last=current;first=false;
+        }
+        return current;
+    };
+    a.nina_change=[](fm::menu::NinaSetting key,bool want,fm::menu::NinaOptions seen){
+        return vice_air_desk::Bridge{vice_air_desk::registration()}.change(key,want,seen);
+    };
     if(g_cfg.exit_game_menu) a.request_exit_game=confirmed_window_close;
     else a.request_exit_game={};
     a.load = [](auto &m) {
@@ -385,6 +413,23 @@ void setup_radio_menu() {
     a.groups=[] {return menu_groups();};
     a.tap_targets=[] {return menu_tap_targets();};
     a.sources=[] {return menu_sources();};
+    g_tune_source.store(-1);
+    a.tuning=custom_tuning;
+    a.tune_source=queue_custom_tuning;
+    a.refresh_streams=[](){return import_live_stations(false);};
+    a.preview_stream=[]()->std::pair<std::string,fm::menu::LocalMove>{
+        viceair::stations::Item station;
+        auto error=viceair::stations::candidate(clipboard_text(),station);
+        if(!error.empty())return {error,{}};
+        const auto path=std::filesystem::path(g_dir)/L"streams.txt";
+        const auto preview=station.name+"\n"+station.host;
+        return {preview,[station,path]()->std::string{
+            if(path!=std::filesystem::path(g_dir)/L"streams.txt")return "Profile changed. Open the menu again.";
+            const auto issue=viceair::stations::append(path,station);
+            if(!issue.empty())return issue;
+            return import_live_stations(true);
+        }};
+    };
     a.source_set=[](const std::string &id,bool on) {return menu_source_set(id,on);};
     a.group_new=[](const std::string &name) {return menu_group_new(name);};
     a.stations_folder=[]() -> std::string {

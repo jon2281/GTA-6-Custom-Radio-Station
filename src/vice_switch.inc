@@ -5,7 +5,7 @@ bool phone_stream_safe=false;
 struct PhoneStart {
     uint64_t ticket=0;
     fm::radio_web::Binding player{};
-    bool switching=false,vehicle=false;
+    bool switching=false,vehicle=false,opening=false;
     int station=-1,extra=-1;
     void finish(bool accepted){
         fm::radio_web::launch.end(ticket,accepted);
@@ -18,28 +18,29 @@ struct PhoneStart {
         if(car && !our_live() && !g_custom_here){phone_ui.note("Tune the car radio to Custom",now);return;}
         if(car && g_x_live && !vice_extra_player()){phone_ui.note("Tune to a music app station",now);return;}
         const auto b=fm::radio_web::from_shortcut();
-        if(!b.pid){phone_ui.note("Open YouTube Music - Radio",now);return;}
-        const auto id=fm::radio_web::launch.begin(b,now);
+        const auto id=b.pid ? fm::radio_web::launch.begin(b,now) : fm::radio_web::launch.beginOpen(now);
         if(!id){phone_ui.note("Player busy. Try again",now);return;}
-        ticket=id;player=b;switching=change;vehicle=car;
+        ticket=id;player=b;switching=change;vehicle=car;opening=!b.pid;
         station=g_engine.station_index();extra=g_cur_x;
-        phone_ui.note("Starting YouTube Music",now);
+        phone_ui.note(opening?"Opening YouTube Music":"Starting YouTube Music",now);
         logf("vice-web: %s requested by phone",change?"switch and play":"play");
     }
     void poll(const vise::game::NativeInvoker& inv,vise::NativeHandle veh,vise::NativeHandle ped,
               bool car,bool allowed,uint64_t now){
         using Result=fm::radio_web::Outcome;
         if(!ticket)return;
-        if(!allowed || !phone_ui.opened || phone_ui.paused_since || !phone_stream_safe ||
+        const bool suspended=opening && phone_ui.paused_since;
+        if(!allowed || !phone_ui.opened || (!suspended && (phone_ui.paused_since || !phone_stream_safe)) ||
            !phone_glass.surface.attached || phone_glass.surface.closing || !g_cfg.spotify ||
            g_spotify_station<0 || car!=vehicle || (car && !our_live() && !g_custom_here) ||
            g_cur_x!=extra || g_engine.station_index()!=station || vice_web_player()==switching){
             finish(false);logf("vice-web: cancelled on screen or radio change");return;
         }
-        const auto result=fm::radio_web::launch.poll(ticket,now);
+        const auto result=fm::radio_web::launch.poll(ticket,now,&player,suspended);
         if(result==Result::starting)return;
-        if(result!=Result::ready || !fm::radio_web::same_binding(player,fm::radio_web::from_shortcut())){
+        if(suspended || result!=Result::ready || !player.pid || !fm::radio_web::same_binding(player,fm::radio_web::from_shortcut())){
             phone_ui.note(result==Result::ambiguous?"Use one RadioWeb window":
+                          result==Result::unavailable?"Open YouTube Music - Radio":
                           result==Result::timeout?"Player didn't respond":
                           result==Result::declined?"Check playback in RadioWeb":"Queue a song in RadioWeb",now);
             finish(false);logf("vice-web: kept current player");return;

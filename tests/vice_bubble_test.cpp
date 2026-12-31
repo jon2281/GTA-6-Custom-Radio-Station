@@ -8,6 +8,7 @@
 #include "spotify.hpp"
 #include "vice_wheel_art.hpp"
 #include "vice_home_strip.hpp"
+#include "vice_home_feed.hpp"
 #include <tuple>
 #include <optional>
 #include <iostream>
@@ -118,14 +119,14 @@ static void art_test(){
     int uploads=0,releases=0;
     struct Stats{int* uploads;int* releases;bool err=false;};
     Stats calls{&uploads,&releases};a.ctx=&calls;
-    a.picture_release=[](void* ctx,uint64_t key){assert(key==901);++*static_cast<Stats*>(ctx)->releases;return VISE_OK;};
+    a.picture_release=[](void* ctx,uint64_t key){assert(key==901 || key==902);++*static_cast<Stats*>(ctx)->releases;return VISE_OK;};
     a.picture_rgba=[](void* ctx,const char* id,unsigned w,unsigned h,const uint8_t* data,size_t n,uint64_t* key){
         auto s=static_cast<Stats*>(ctx);
         ++*s->uploads;
         if(s->err)return VISE_ERR_UNAVAILABLE;
-        assert(std::string(id)=="vice_air_custom_now_01" && w==2 && h==2 && n==16);
+        assert(std::string(id)==WheelCover::names[*s->uploads==1?0:1] && w==2 && h==2 && n==16);
         assert(data[0]==4 && data[8]==20);
-        *key=901;return VISE_OK;
+        *key=*s->uploads==1?901:902;return VISE_OK;
     };
     WheelCover wheel;
     auto cover=std::make_shared<CoverImage>();
@@ -139,10 +140,10 @@ static void art_test(){
     for(int i=0;i<30;++i)assert(!wheel.prepare(a,next));
     assert(uploads==5);
     calls.err=false;
-    assert(wheel.prepare(a,std::make_shared<CoverImage>(*next))==901);
+    assert(wheel.prepare(a,std::make_shared<CoverImage>(*next))==902);
     assert(uploads==6);
     a.size=12;assert(!wheel.prepare(a,cover));
-    wheel.release(a);assert(releases==1 && !wheel.key);
+    wheel.release(a);assert(releases==2 && !wheel.key);
     ArtWindow poll;
     assert(poll.due(0,true,true));poll.sampled(0,false);
     assert(!poll.due(649,false,true) && !poll.due(650,false,false));

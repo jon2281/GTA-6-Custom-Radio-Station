@@ -1,5 +1,6 @@
 #pragma once
 #include "vice_home_layout.hpp"
+#include "vice_home_geometry.hpp"
 #include <cstdint>
 
 namespace vicehome {
@@ -8,6 +9,7 @@ struct Report { Layout result; unsigned count; unsigned layouts=0; unsigned land
 bool start(bool buttons=false) noexcept;
 bool selectable() noexcept;
 Report report() noexcept;
+Geometry geometry() noexcept;
 void stop() noexcept;
 inline bool ready() noexcept {return report().result==Layout::installed;}
 } // namespace vicehome

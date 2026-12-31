@@ -152,6 +152,7 @@ void NativePane::open(const Actions& a){
     menu.open();
     layout();
     current_tab=-1;
+    desk={};desk_due=0;
     status_due=0;
     status.clear();
     load_stations();   // the Advanced tab's Groups
@@ -160,7 +161,10 @@ void NativePane::open(const Actions& a){
 void NativePane::cancel(){
     files.cancel(); links.cancel();
     station_list=false;from_advanced=false;source_list=false;
+    stream_preview={};tune_items.clear();source_start=0;
     page=Page::root;focus_id.clear();return_id.clear();
+    // Keep the Playback selection across child pages. A tab switch or close
+    // disposes of the snapshot and retires all of its event tokens.
     ++edit_token;
     menu.spec=nullptr;
     menu.draft.clear();
@@ -172,6 +176,7 @@ void NativePane::cancel(){
 void NativePane::close(){
     menu.close();
     cancel();
+    inbox={};draft_index=0;desk={};desk_due=0;
     files.load({});links.load({});stations.load({});station_kinds.clear();station_volumes.clear();station_info.clear();
     station_start=0;
     rows.clear();
@@ -182,6 +187,11 @@ void NativePane::tab(unsigned t){
     menu.flush_slider();
     cancel();
     current_tab=int(t);
+    inbox={};draft_index=0;
+    if(current_tab==0 && menu.loaded){
+        read_desk();
+        read_drafts(); // one load on entry, never a per-frame Inbox poll
+    }
     if(current_tab==stations_tab){   // a list, shown in place of the tab's own row (the switch, also the list's first)
         station_list=true;stations.load({});
         load_library();navigate(Page::library);
@@ -239,9 +249,8 @@ void NativePane::refresh(){
             add(t,"Library","links.open","YouTube Links","Add or remove YouTube and YouTube Music links, or retry a failed link.\n\n"+youtube_access,NativeRow::action,0,1,true);
             if(menu.act.sources)
                 add(t,"Library","sources.open","Your sources",
-                    "Turn each music source on or off: the music folder, each link, stream and playlist, and the apps.\n\n"
-                    "Off: it isn't one of Custom's sources. With Multiple stations, it doesn't get a station of its own "
-                    "(from the next time the game starts).",NativeRow::action,0,1,true);
+                    "Choose what plays on Custom, add a live radio link or turn individual sources on and off. "
+                    "Use Music player to switch between Spotify and YouTube Music.",NativeRow::action,0,1,true);
         }
         if(t==advanced_tab){
             // Groups: several stations in one place on the radio wheel. Each opens its page (name, place, world radios).
@@ -457,6 +466,10 @@ void NativePane::refresh(){
             if(f->key=="controls_preset")paragraph("Restart the game after choosing a preset. Until then your current controls stay active.");
             else if(f->restart)paragraph("Restart the game for this change to take effect.");
             paragraph("Default: "+keycap(*f,menu.display(*f,f->def)));
+            if(f->key=="dj_enabled" && menu.loaded && menu.setting(*field("dj_voice"))=="3"){
+                label="DJ Nina (British)";
+                help="Plays Nina's recorded breaks. The AI writer runs separately.\n\n"+help;
+            }
             add(t,section,f->key,label,help,kind,now,max,enabled);
             if(menu.loaded && differs_from_default(*f,menu.pending_slider==f?menu.pending_value:menu.setting(*f))){
                 modified=true;
@@ -466,6 +479,7 @@ void NativePane::refresh(){
             if(numeric(*f) && f->key!="outside_volume")rows.back().flags|=NativeRow::exact;
             rows.back().minimum=minimum;
             rows.back().step=stride;
+            if(f->key=="dj_voice")desk_shortcuts(t);
             if(f->key=="dj_youtube_web")
                 for(const auto &a:playback_actions)
                     add(t,"Player controls",a.id,a.label,menu.transport_help(a.command),
@@ -480,6 +494,9 @@ void NativePane::refresh(){
             std::string("Exit the game after confirmation.\n\n")+exit_warning,
             NativeRow::action,0,1,true);
     roots=unsigned(rows.size());
+    // cr_publish accepts 256 rows total across all tabs. Reserve slots for
+    // headings, station controls, page navigation and contextual actions.
+    library_window=std::clamp(256-int(roots)-12,1,128);
     if(page!=Page::root && current_tab>=0)context_rows();
     if(roots<rows.size() && !menu.message.empty()){
         // What the last action did: on the row it was for, or the one in focus if that row is gone. While typing, on all.
@@ -500,6 +517,9 @@ void NativePane::navigate(Page next,std::string focus){
     page=next;focus_id=std::move(focus);++edit_token;
 }
 void NativePane::back(){
+    if(source_list && stream_preview.second){
+        stream_preview={};menu.message.clear();navigate(Page::library,"stream.paste");return;
+    }
     if(station_list && page==Page::value){   // renaming a station: back to its page
         menu.spec=nullptr;menu.draft.clear();
         if(menu.visible())menu.go(4);
@@ -586,6 +606,7 @@ void NativePane::load_stations(){
 void NativePane::load_library(){
     if(source_list){
         source_items=menu.act.sources?menu.act.sources():std::vector<SourceRow>{};
+        tune_items=menu.act.tuning?menu.act.tuning():std::vector<SourceRow>{};
         status.clear();status_due=0;
         return;
     }
@@ -600,8 +621,6 @@ void NativePane::load_library(){
     if(!youtube && menu.act.local_files)lib.load(menu.act.local_files());
     status.clear();status_due=0;
 }
-// Bound the number of live native widgets. Overflow is navigable in both directions.
-static constexpr int library_window=128;
 // The Stations page: the stations on the wheel in wheel order, a group as one row in its place (it opens a page with
 // its stations, each with a page of its own), then what is not on the wheel (only when there is some). A group's own
 // settings are in the Advanced tab. A station's page has the everyday settings first; what needs a restart is under a
@@ -774,19 +793,241 @@ void NativePane::station_rows(){
         (kind==2 || kind==3?"\n\nOnly while it's on the radio wheel.":""));
     action("More","st.open","Open folder",about);
 }
-// Your sources: one switch per music source Custom has (Actions::sources).
+// Tuning and visibility are separate. Selecting a source never hides another.
 void NativePane::source_rows(){
     const std::string title="Your sources";
+    if(stream_preview.second){
+        action("Add live station","stream.cancel","Cancel",stream_preview.first);
+        action("Add live station","stream.save","Save station",stream_preview.first+
+            "\n\nThis adds the station to Custom. Your current audio stays selected.");
+        return;
+    }
     action(title,"list","Return to Music sources",
-        "Each switch turns a music source on or off. Off: it isn't one of Custom's sources, and with Multiple stations it "
-        "doesn't get a station of its own (from the next time the game starts). Its link, playlist or files are kept.");
-    if(source_items.empty())action(title,"empty","No sources yet","Add songs, links, streams or a playlist first.",false);
-    for(size_t i=0;i<source_items.size() && i<size_t(library_window);++i){
+        "Choose a source by name. Change the desktop player under Playback & volume.");
+    // Tuning and visibility share a single native page budget.
+    const size_t tunes=menu.act.tune_source?tune_items.size():0;
+    const size_t count=tunes+source_items.size(), window=size_t(library_window);
+    source_start=count?std::min(source_start,((count-1)/window)*window):0;
+    const size_t end=std::min(count,source_start+window);
+    if(source_start)action(title,"sources.prev","Previous sources","Go to the previous page.");
+    for(size_t i=source_start;i<tunes && i<end;++i){
+        const auto& s=tune_items[i];
+        action("Play on Custom","tune."+std::to_string(i),s.label+(s.on?"  ·  Selected":""),s.help);
+    }
+    if(menu.act.preview_stream)
+        action("Live radio","stream.paste","Add copied station link",
+            "Copy one direct radio stream link, then select this option. To give it a name, copy Name=https://... instead. Review it before saving.");
+    if(menu.act.refresh_streams)
+        action("Live radio","stream.refresh","Refresh new stations",
+            "Pick up stations added in the Vice Air Sources desktop editor. Existing stations and your current selection stay in place.");
+    if(source_items.empty() && tune_items.empty())action(title,"empty","No sources yet","Add a station, music file or playlist.",false);
+    for(size_t n=std::max(tunes,source_start);n<end;++n){
+        const auto i=n-tunes;
         const auto& s=source_items[i];
-        add(current_tab,title,"src."+std::to_string(i),s.label,s.help,NativeRow::toggle,s.on?1:0,1,true);
+        add(current_tab,menu.act.tuning?"Show in Custom":title,"src."+std::to_string(i),s.label,s.help,NativeRow::toggle,s.on?1:0,1,true);
+    }
+    if(end<count)action(title,"sources.next","More sources","Go to the next page.");
+}
+// This is a normal child page in the existing pause menu. Keep the root
+// layout constant even if Studio is missing, closed or being upgraded.
+void NativePane::read_desk(){
+    desk=menu.act.nina_read?menu.act.nina_read():NinaOptions{};
+    desk_due=GetTickCount64()+3000;
+}
+std::string NativePane::desk_status()const{
+    if(!desk.linked)return "Studio is not linked. Use ViceAirStudio.exe from the extracted ZIP. Recorded breaks still work.";
+    const bool open=desk.studio==StudioState::open;
+    std::string s=open?"Studio is open. ":desk.studio==StudioState::closed?
+        "Studio is closed. ":"Studio status unknown. ";
+    if(!desk.local)return s+"The writer is off. Nina's recorded breaks can still play.";
+    s+=desk.large?"27B writer selected. ":"4B writer selected. ";
+    if(!desk.after)return s+"Draft after play is off.";
+    return s+(open?"Leave Studio open until you quit. New radio cues can become private Inbox drafts.":
+        "Draft after play is on. Open AI Desk and leave Studio open through game exit for new drafts.");
+}
+void NativePane::desk_shortcuts(int t){
+    // Stable IDs and row counts, even with no desktop link or with the DJ off.
+    const bool writable=menu.loaded && desk.linked && bool(menu.act.nina_change);
+    const auto statusLine=desk_status();
+    add(t,"DJ & news","nina.quick","AI Desk writer",
+        statusLine+"\n\nOn enables local writing. Off also disables Draft after play. Neither setting changes recorded breaks or launches Studio.",
+        NativeRow::toggle,desk.linked && desk.local,1,writable);
+    add(t,"DJ & news","nina.draft","Draft after play",
+        statusLine+"\n\nTurn on the AI Desk writer first. Studio can draft up to three ideas after you quit. Review them in Inbox.",
+        NativeRow::toggle,desk.linked && desk.local && desk.after,1,writable && desk.local);
+    add(t,"DJ & news","nina.open","DJ Nina & AI Desk >",
+        "Change the host, choose breaks or set up the writer. For a joke, go down to Latest drafts.\n\n"+statusLine,
+        NativeRow::action,0,1,menu.loaded);
+    // Native setting values have a separate path from submenu commands.
+    // The first joke must be visible before the first button press.
+    nina_draft_rows(t,true);
+}
+void NativePane::read_drafts(const std::string& keep){
+    inbox={};draft_index=0;
+    if(!desk.linked || !menu.act.nina_inbox)return;
+    try{inbox=menu.act.nina_inbox();}catch(...){inbox.note="Inbox unavailable. Try again later.";}
+    for(size_t i=0;i<inbox.entries.size();++i)if(inbox.entries[i].text==keep){draft_index=i;break;}
+}
+static std::string short_draft(const std::string& text,size_t limit=26){
+    if(text.size()<=limit)return text;
+    if(limit<=3)return "...";
+    size_t end=limit-3;
+    while(end && (static_cast<unsigned char>(text[end])&192)==128)--end;
+    const auto space=text.rfind(' ',end);
+    if(space!=text.npos && space>=12)end=space;
+    while(end && std::string_view(" .,-!?").find(text[end-1])!=std::string_view::npos)--end;
+    return text.substr(0,end)+"...";
+}
+void NativePane::nina_draft_rows(int t,bool inline_rows){
+    // Keep all four indices stable even if the linked app or a draft goes away.
+    const bool has=draft_index<inbox.entries.size();
+    const NinaDraft blank{};
+    const auto& d=has?inbox.entries[draft_index]:blank;
+    const bool queued=d.use!=NinaUse::off;
+    const auto n=inbox.entries.size();
+    const bool fresh=draft_index<inbox.fresh;
+    const std::string section=inline_rows?"DJ & news":has && !fresh?"Saved picks":"Latest drafts";
+    const std::string position=std::string(inline_rows?(fresh?"Latest drafts ":"Saved pick "):(fresh?"Draft ":"Saved "))+
+        std::to_string(draft_index+1)+"/"+std::to_string(n)+"  ";
+    const std::string state=!menu.act.nina_pick?"Text preview. Listen to a draft in Studio.":!queued?(d.ready?"Recording ready. Off air.":"Text only. Off air."):
+        d.failed?"Voice not ready. Turn the pick off and on to retry.":
+        !d.ready?"Queued for voice after you quit.":
+        d.queuedThisDrive?"Recorded. Starts next drive.":
+        d.use==NinaUse::once?"Ready for one complete break.":"In rotation.";
+    const std::string hint=!desk.linked?"Link Studio to see drafts. Nina's recorded breaks still work.":
+        !inbox.note.empty()?inbox.note:"No drafts yet. Open Studio and enable the writer and Draft after play. Leave Studio open through game exit.";
+    const bool can=has && menu.loaded && bool(menu.act.nina_pick);
+    const std::string pick=has?d.text+"\n\n"+state+"\n":hint;
+    if(inline_rows){
+        // Even with an empty, single or temporarily unlinked Inbox, keep
+        // every root item's index, widget type, tab and section permanent.
+        const std::string label=has?position+short_draft(d.text,38-position.size()):
+            !desk.linked?"Latest drafts - link Studio":inbox.note.empty()?"Latest drafts - empty":"Latest drafts - check Inbox";
+        add(t,section,"nina.latest",label,
+            has?d.text+"\n\n"+(n>1?"Left / Right to browse. ":"One draft. ")+state+
+                "\nBrowsing does not schedule a recording.":hint+"\nReopen Playback to refresh.",
+            NativeRow::choice,static_cast<int>(draft_index),n>1?static_cast<int>(n-1):1,menu.loaded && n>1);
+        if(!menu.act.nina_pick)return;
+        add(t,section,"nina.rewind","Play after a rewind",
+            has?pick+"On waits for a rewind. Off uses regular breaks. Choose a playback switch below to use this joke.":hint,
+            NativeRow::toggle,has && d.rewind,1,can);
+    }else{
+        action(section,"nina.preview",has?position+short_draft(d.text):!desk.linked?"Link Studio to read drafts":
+               inbox.note.empty()?"No drafts yet":"Check Inbox",
+               has?d.text+"\n\n"+state+(n>1?" Select to read the next joke.":"")+"\nOnly selected lines can play.":
+                   hint+"\n\nSelect to check again.",true);
+        if(!menu.act.nina_pick)return;
+        action(section,"nina.when",has?(d.rewind?"Play after a rewind":"Regular breaks"):"When to play",
+               has?pick+"Select to switch between rewind reactions and regular breaks. Choose this before scheduling the line.":hint,can);
+    }
+    const std::string needs=has && !d.ready && !desk.local?
+        "Enable AI Desk writer to prepare a new recording.":std::string();
+    const std::string voice=d.ready?"Uses the prepared recording.":"Uses local Nina voice after exit. Allow time before relaunch.";
+    add(t,section,inline_rows?"nina.try":"nina.once","Test next drive",!has?hint:pick+
+        (needs.empty()?"Hear it once, then return to the usual lineup. Interruptions get another chance. "+voice:needs),
+        NativeRow::toggle,d.use==NinaUse::once,1,can && (needs.empty() || d.use==NinaUse::once));
+    add(t,section,inline_rows?"nina.keep":"nina.rotate","Add to rotation",!has?hint:pick+
+        (needs.empty()?"Keep it in the mix from the next drive. Switch off to remove it. Replaces the one-time test. "+voice:needs),
+        NativeRow::toggle,d.use==NinaUse::rotate,1,can && (needs.empty() || d.use==NinaUse::rotate));
+}
+void NativePane::choose_draft(const std::string& id,int value){
+    if(id=="nina.latest" || id=="nina.preview"){
+        if(id=="nina.latest"){
+            if(value<0 || size_t(value)>=inbox.entries.size() || size_t(value)==draft_index)return;
+            draft_index=size_t(value);
+        }else if(inbox.entries.empty())read_drafts();
+        else draft_index=(draft_index+1)%inbox.entries.size();
+        ++edit_token;focus_id=id;
+        if(!inbox.entries.empty() && menu.act.nina_browse)
+            menu.act.nina_browse(unsigned(draft_index+1),unsigned(inbox.entries.size()));
+        return;
+    }
+    if(draft_index>=inbox.entries.size()||!menu.act.nina_pick)return;
+    const auto d=inbox.entries[draft_index];
+    const bool cue=id=="nina.when" || id=="nina.rewind";
+    const bool once=id=="nina.once" || id=="nina.try";
+    if(id=="nina.rewind" && bool(value)==d.rewind)return;
+    if(cue && d.use==NinaUse::off){
+        inbox.entries[draft_index].rewind=!d.rewind;
+        ++edit_token;focus_id=id;return;
+    }
+    const auto mode=cue?d.use:!value?NinaUse::off:once?NinaUse::once:NinaUse::rotate;
+    if(!cue && (d.use==mode || (!value && once!=(d.use==NinaUse::once))))return;
+    try{menu.message=menu.act.nina_pick(d,{mode,cue?!d.rewind:d.rewind});}
+    catch(...){menu.message="Could not update the pick. Check your Inbox.";}
+    read_drafts(d.text);
+    ++edit_token;focus_id=id;
+}
+void NativePane::nina_rows(){
+    const bool activeHost=menu.setting(*field("dj_enabled"))=="1" && menu.setting(*field("dj_voice"))=="3";
+    const bool linked=desk.linked;
+    const std::string linkHint="Open Studio / ViceAirStudio.exe from the extracted ZIP once. In Nina's desk, select Set up AI writer. Then reopen Playback.";
+    add(current_tab,"On air","nina.host","DJ Nina (British)",
+        "On selects Nina and enables Radio DJ. Off silences the DJ and reports. Choose another host with DJ voice on the previous page.\n\n"
+        "Nina uses recorded breaks. Song names and news keep their own voices. No AI is required.",
+        NativeRow::toggle,activeHost,1,menu.loaded && bool(menu.act.save_batch));
+    nina_draft_rows(current_tab);
+    action("AI Desk","nina.openDesk",!linked?"Set up Studio":desk.studio==StudioState::open?"Studio is open":
+           desk.studio==StudioState::closed?"Open Studio for new drafts":"Check Studio",
+        linked?desk_status()+"\n\nOpen the desktop app and leave Studio open while you play. This may switch windows. The app can stay minimised.\n\n"
+               "You can also use ViceAirStudio.exe from the extracted ZIP. Opening Studio does not load a model.":linkHint);
+    add(current_tab,"AI Desk","nina.local","AI Desk writer",
+        linked?"Enable writing with local Ollama. Switch this off to stop after-play drafts. Your saved jokes and recorded breaks stay available.":linkHint,
+        NativeRow::toggle,desk.local,1,linked);
+    add(current_tab,"AI Desk","nina.after","Draft after play",
+        !linked?linkHint:!desk.local?"Turn on the AI Desk writer first. Recorded breaks still work.":
+        "Leave Studio open until the game closes. New radio cues choose one theme. Nina drafts up to three ideas after you quit.\n\n"
+        "Look in Inbox. Drafts stay private until you choose to use them.",
+        NativeRow::toggle,desk.local && desk.after,1,linked && desk.local);
+    add(current_tab,"AI Desk","nina.large","27B writer",
+        !linked?linkHint:!desk.local?"Turn on the AI Desk writer first.": 
+        "Off uses the lighter 4B model. On uses 27B and needs much more video memory. Install the matching model in Ollama.\n\n"
+        "This changes the writer only. It does not change Nina's voice.",
+        NativeRow::toggle,desk.large,1,linked && desk.local);
+    action("Help","nina.how","How to use Nina",
+        "For recorded jokes, enable DJ Nina and tune to Vice Air. For new ideas, open AI Desk and enable the AI Desk writer plus Draft after play.\n\n"
+        "In Playback, highlight Latest drafts and press Left or Right to browse. Use Studio to preview a draft. Broadcasts use the recorded pack.");
+    action("Help","list","Return to Playback","Change DJ voice, spacing, volume or news on the previous page.");
+}
+void NativePane::nina_event(const std::string& id,int value){
+    if(id=="list"){back();return;}
+    if(id=="nina.preview"||id=="nina.when"||id=="nina.once"||id=="nina.rotate"){choose_draft(id,value);return;}
+    if(id=="nina.host"){
+        const Field* dj=field("dj_enabled");
+        const Field* voice=field("dj_voice");
+        std::vector<SettingEdit> edits;
+        auto change=[&](const Field* f,std::string next){
+            const auto old=menu.setting(*f);
+            if(old!=next)edits.push_back({f,old,next});
+        };
+        if(value)change(voice,"3");
+        if(value || menu.setting(*voice)=="3")change(dj,value?"1":"0");
+        if(!edits.empty()){
+            menu.message=menu.act.save_batch?menu.act.save_batch(edits):"Settings unavailable.";
+            if(!menu.message.empty())return;
+            for(const auto& edit:edits){
+                menu.data[edit.field->key]=edit.after;
+                if(menu.failed_inline==edit.field){menu.failed_inline=nullptr;menu.inline_error.clear();}
+            }
+        }
+        menu.message=value?"Nina is on. The next eligible break will use her recordings.":"Radio DJ is off.";
+    }else if(id=="nina.how"){
+        menu.message="Open ViceAirStudio.exe from the ZIP. Choose Nina's desk, then Set up AI writer.";
+    }else if(!desk.linked || !menu.act.nina_change){
+        menu.message="Use ViceAirStudio.exe from the extracted ZIP. Recorded jokes work without Studio.";
+    }else{
+        NinaSetting key;
+        if(id=="nina.local")key=NinaSetting::local;
+        else if(id=="nina.after")key=NinaSetting::after;
+        else if(id=="nina.large")key=NinaSetting::large;
+        else if(id=="nina.openDesk")key=NinaSetting::open;
+        else return;
+        menu.message=menu.act.nina_change(key,value!=0,desk);
+        read_desk();
     }
 }
 void NativePane::context_rows(){
+    if(page==Page::nina){nina_rows();return;}
     if(page==Page::value){draft_rows();return;}
     if(page==Page::exit_confirm){
         action("Exit Game?","exit.cancel","Cancel",exit_warning);
@@ -836,6 +1077,33 @@ void NativePane::library_event(const std::string& id,int value){
     auto& a=menu.act;
     if(id=="list" || id=="no"){back();return;}
     if(source_list){
+        if(stream_preview.second){
+            if(id=="stream.cancel"){back();return;}
+            if(id!="stream.save")return;
+            auto save=std::move(stream_preview.second);stream_preview={};
+            menu.message=save();load_library();navigate(Page::library,"stream.paste");return;
+        }
+        if(id=="sources.next" || id=="sources.prev"){
+            const auto window=size_t(library_window);
+            if(id=="sources.next")source_start+=window;
+            else source_start=source_start>window?source_start-window:0;
+            navigate(Page::library,id=="sources.next"?"sources.prev":"sources.next");
+            return;
+        }
+        if(id=="stream.paste" && a.preview_stream){
+            stream_preview=a.preview_stream();
+            if(!stream_preview.second){menu.message=stream_preview.first;stream_preview={};}
+            else menu.message.clear();
+            navigate(Page::library,stream_preview.second?"stream.cancel":id);return;
+        }
+        if(id=="stream.refresh" && a.refresh_streams){
+            menu.message=a.refresh_streams();load_library();navigate(Page::library,id);return;
+        }
+        if(id.starts_with("tune.") && a.tune_source){
+            for(size_t i=0;i<tune_items.size();++i)
+                if(id=="tune."+std::to_string(i)){menu.message=a.tune_source(tune_items[i].id);break;}
+            load_library();navigate(Page::library,id);return;
+        }
         if(id.starts_with("src.") && a.source_set){
             const size_t i=std::stoul(id.substr(4));
             if(i<source_items.size())menu.message=a.source_set(source_items[i].id,value!=0);
@@ -1127,6 +1395,18 @@ bool NativePane::apply(unsigned ix,int value,uint32_t token){
         back(); // Retire the confirmation token before dispatching the request.
         feedback=focus_id;
         if(id=="exit.confirm")menu.message=confirmed_game_exit(menu.act);
+    }else if(page==Page::nina)nina_event(id,value);
+    else if(page==Page::root && (id=="nina.quick" || id=="nina.draft")){
+        nina_event(id=="nina.quick"?"nina.local":"nina.after",value);
+    }else if(page==Page::root && (id=="nina.latest" || id=="nina.rewind" || id=="nina.try" || id=="nina.keep")){
+        if(id=="nina.latest" && (size_t(value)>=inbox.entries.size() || size_t(value)==draft_index))return false;
+        choose_draft(id,value);
+    }else if(page==Page::root && id=="nina.open"){
+        const std::string keep=draft_index<inbox.entries.size()?inbox.entries[draft_index].text:std::string();
+        cancel();return_id=id;
+        read_desk();
+        read_drafts(keep);
+        navigate(Page::nina,"nina.host");
     }else if(auto a=playback_action(id); a && page==Page::root && menu.act.transport){
         menu.message=menu.act.transport(a->command);
     }else if(id=="game.exit")return open_exit_confirmation();
@@ -1151,7 +1431,7 @@ bool NativePane::apply(unsigned ix,int value,uint32_t token){
     }
     else if(id=="sources.open"){
         cancel();return_id=id;source_list=true;
-        load_library();navigate(Page::library,source_items.empty()?"list":"src.0");
+        load_library();navigate(Page::library,!tune_items.empty()?"tune.0":source_items.empty()?"list":"src.0");
     }
     else if(id=="files.open" || id=="links.open"){
         cancel();return_id=id;youtube=id=="links.open";
@@ -1201,6 +1481,18 @@ bool NativePane::update(uint64_t now){
         feedback=menu.pending_slider->key;
         menu.flush_slider();
         changed=true;
+    }
+    if(current_tab==0 && menu.loaded && (page==Page::root || page==Page::nina) &&
+       menu.act.nina_read && now>=desk_due){
+        desk_due=now+3000;
+        const auto next=menu.act.nina_read();
+        if(next!=desk){
+            const bool linkChanged=desk.linked!=next.linked;
+            desk=next;
+            if(linkChanged){read_drafts();++edit_token;}
+            if(feedback.starts_with("nina."))menu.message.clear();
+            changed=true;
+        }
     }
     if(page==Page::item && youtube && now>=status_due){
         status_due=now+750;

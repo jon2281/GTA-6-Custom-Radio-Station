@@ -15,6 +15,7 @@
 #include <thread>
 #include <vector>
 #include <functional>
+#include <chrono>
 #include <windows.h>
 
 namespace fm::dj {
@@ -116,7 +117,14 @@ class Host {
     nina::Order takes;
     int loaded_take = 0;
     std::atomic<int> completed_take{0},take_started{0},take_ended{0};
+    using Pick=std::function<int(bool,std::vector<int16_t>&)>;
+    Pick pick;
+    std::function<void()> markHeard;
+    std::atomic<bool> completed_pick{false};
     void commit_take() {
+        if(completed_pick.exchange(false)&&markHeard){
+            try{markHeard();}catch(...){} // Retire only an uninterrupted, still-matching pick.
+        }
         if(const int code=completed_take.exchange(0)){
             try { takes.commit(code); } catch(...) {} // History failures must never stop playback.
         }
@@ -269,8 +277,17 @@ class Host {
     void work() {
         for (;;) {
             std::unique_lock<std::mutex> guard(lock);
-            changed.wait(guard,[this]{return stop || phase.load()==queued;});
-            if (stop) return;
+            const auto wake=[this]{return stop||phase.load()==queued||completed_pick.load();};
+            // A full custom take gets its receipt even if there is no later
+            // break. No mutex acquisition, file I/O or signal in the mixer.
+            const auto active=phase.load();
+            if((loaded_tag==2301||loaded_tag==2302)&&(active==ready||active==mixing))
+                changed.wait_for(guard,std::chrono::milliseconds(150),wake);
+            else changed.wait(guard,wake);
+            if(stop){guard.unlock();commit_take();return;}
+            if(phase.load()!=queued){
+                guard.unlock();commit_take();continue;
+            }
             const int id=request,voice=voice_id;
             const bool event=event_take;
             const bool favorite=favorite_take;
@@ -282,7 +299,17 @@ class Host {
             loaded_tag=0;
             audition=id>=2101 && id<=2104;
             const bool rewind_line=id>=2201 && id<=2204;
-            if(rewind_line){
+            if(pick && voice==3 && (rewind_line||(!event&&!favorite&&id>=301&&id<=314))){
+                try{
+                    int tag=pick(rewind_line,clip);
+                    if((tag==2301||tag==2302)&&clip.size()>4800&&clip.size()<=maximum){
+                        loaded_tag=tag;ok=true;
+                    }
+                }catch(...){} // Missing or invalid pick always falls through to the original clip.
+            }
+            if(ok){
+                // Pick loaded. Nothing enters the recorded-take history.
+            }else if(rewind_line){
                 try {
                     ok=nina_clip(nina::Rewind+id-2201);
                     if(ok)loaded_tag=id;
@@ -307,9 +334,10 @@ class Host {
         }
     }
 public:
-    bool start(const std::wstring& directory,int percent,unsigned seed) {
+    bool start(const std::wstring& directory,int percent,unsigned seed,Pick select={},std::function<void()> heard={}) {
         if (loader.joinable()) return false;
         dir=directory; stop=false;
+        pick=std::move(select);markHeard=std::move(heard);completed_pick=false;
         news_bank=dir+L"\\..\\..\\..\\scripts\\vice-air\\ViceAirNews.bank";
         FILE* pack=nullptr;uint32_t magic=0;
         expanded=!_wfopen_s(&pack,news_bank.c_str(),L"rb") && pack &&
@@ -357,10 +385,10 @@ public:
     int started_take() {return take_started.exchange(0);}
     int finished_take() {return take_ended.exchange(0);}
     bool preview_pending() const {return next_preview.load()!=0;}
-    bool rewind_line(int slot) {
+    bool rewind_line(int slot,bool dedicated=false) {
         if(slot<1 || slot>4 || !loader.joinable() || busy() || requested_level.load()<=0.f)return false;
         std::lock_guard<std::mutex> guard(lock);
-        request=2200+slot; voice_id=0; event_take=favorite_take=false;
+        request=2200+slot; voice_id=dedicated?3:0; event_take=favorite_take=false;
         cancel=false; phase=queued; changed.notify_one();return true;
     }
     bool preview() {
@@ -434,6 +462,7 @@ public:
             // An interrupted audition gets another chance at the next safe break.
             if(audition && !abort)next_preview=loaded_tag==4 ? 0 : loaded_tag+1;
             if(loaded_tag)finished.store(abort ? -loaded_tag : loaded_tag);
+            if(!abort&&(loaded_tag==2301||loaded_tag==2302))completed_pick.store(true);
             if(loaded_take){
                 if(!abort)completed_take.store(loaded_take);
                 take_ended.store(abort ? -loaded_take : loaded_take);

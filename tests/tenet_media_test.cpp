@@ -47,6 +47,18 @@ int main() {
         assert(!g.begin(Lookup::absent,v,10060,false));
         assert(g.begin(Lookup::absent,v,10060,stable()));
         assert(!g.begin(Lookup::absent,v,10080,stable()));
+        // Simulate the live session gap. The first read at 62 ms can miss
+        // the player's session. No retries for any identity or input change.
+        assert(Gap::delay(0,Lookup::absent,10042,10042,10000,true)==20);
+        assert(Gap::delay(1,Lookup::absent,10062,10042,10000,true)==32);
+        assert(Gap::delay(2,Lookup::absent,10094,10042,10000,true)==40);
+        assert(!Gap::delay(3,Lookup::absent,10134,10042,10000,true));
+        assert(!Gap::delay(1,Lookup::absent,10062,10042,10000,false));
+        assert(!Gap::delay(1,Lookup::absent,10180,10042,10000,true));
+        assert(!Gap::delay(2,Lookup::absent,10410,10320,10000,true));
+        assert(!Gap::delay(0,Lookup::absent,10042,10044,10000,true));
+        for(auto seen:{Lookup::unknown,Lookup::invalid,Lookup::selected,Lookup::ambiguous})
+            assert(!Gap::delay(1,seen,10062,10042,10000,true));
         assert(!g.same_track(v,false,true,true,211));
         assert(!g.same_track(v,true,false,true,211));
         assert(!g.same_track(v,true,true,false,211));

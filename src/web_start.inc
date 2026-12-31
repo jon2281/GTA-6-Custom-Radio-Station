@@ -8,6 +8,8 @@ struct WebStarter {
     using Result=radio_web::Outcome;
     uint64_t id=0;
     vice_transport::Activation flow;
+    vice_transport::Startup startup{};
+    uint64_t nextOpen=0;
     Session commanded{nullptr};
     radio_web::Binding owner{};
     bool confirmed=false;
@@ -48,9 +50,9 @@ struct WebStarter {
                 }
             }catch(...){}
         }
-        commanded=nullptr;confirmed=false;id=0;flow={};owner={};
+        commanded=nullptr;confirmed=false;id=0;flow={};owner={};startup={};
     }
-    void poll(const Manager& mgr,MixerSessions& mixer,ULONGLONG& fast){
+    void poll(const Manager& mgr,MixerSessions& mixer,ULONGLONG& fast,bool listenerPaused){
         auto& box=radio_web::launch;
         if(!id && !box.active())return;
         const auto q=box.snapshot();
@@ -61,7 +63,8 @@ struct WebStarter {
             if(id && (!q.valid(now) || q.status!=Result::ready))clear(false,mgr);
             return;
         }
-        if(!id){id=q.serial;owner=q.owner;flow={q.start,false};}
+        if(q.paused)return;
+        if(!id){id=q.serial;owner=q.owner;flow={q.start,false};startup={};}
         auto finish=[&](Result r){
             const bool posted=box.answer(id,r,GetTickCount64());
             if(posted && r==Result::ready){
@@ -73,7 +76,43 @@ struct WebStarter {
             }
         };
         try{
+            if(q.opening && !owner.pid){
+                if(!startup.marker(now))return;
+                auto b=radio_web::from_shortcut();
+                if(!b.pid){
+                    if(now-q.start>=8500){finish(Result::unavailable);return;}
+                    if(startup.sent)return;
+                    if(now<nextOpen){finish(Result::unavailable);return;}
+                    Session stale{nullptr};
+                    const auto before=lookup(mgr,stale);
+                    if(before==State::pending)return;
+                    if(before!=State::absent){finish(Result::ambiguous);return;}
+                    auto opened=radio_web::openInstalledPlayer([&]{
+                        return !g_quit && !g_in_helper && box.waiting(id,GetTickCount64());
+                    });
+                    if(opened==radio_web::Open::changed)return;
+                    if(opened==radio_web::Open::unavailable){
+                        L("vice-web: automatic start unavailable, open the dedicated shortcut");
+                        finish(Result::unavailable);return;
+                    }
+                    startup.sent=true;
+                    nextOpen=now+10000;
+                    L("vice-web: waiting for the dedicated RadioWeb window");
+                    return;
+                }
+                if(!box.attach(id,b,GetTickCount64()))return;
+                owner=b;
+                flow={GetTickCount64(),false};
+                L("vice-web: dedicated player attached, waiting for its queue");
+                return;
+            }
             if(!eligible()){finish(Result::missing);return;}
+            // A car entry alone must not undo Pause in this exact app.
+            // A direct Play press can still resume it.
+            if(q.respectsManualPause(radio_web::bound.load(),listenerPaused)){
+                L("vice-web: keeping the listener's pause on vehicle entry");
+                finish(Result::cancelled);return;
+            }
             Session player{nullptr};
             const auto state=lookup(mgr,player);
             if(state==State::ambiguous || (commanded && player && player!=commanded)){
@@ -108,6 +147,7 @@ struct WebStarter {
                 return;
             }
             if(step==Step::control){
+                if(!startup.due(now))return;
                 // This predicate is called before the search and once more at
                 // dispatch. A late session always wins over a browser action.
                 auto check=[&]{
@@ -116,6 +156,9 @@ struct WebStarter {
                 };
                 const auto c=radio_web::startLoadedPlayer(owner,check);
                 if(c==radio_web::Click::changed)return;
+                if(c==radio_web::Click::unavailable &&
+                   startup.retry(GetTickCount64(),flow.start,q.opening))return;
+                if(c==radio_web::Click::declined){finish(Result::declined);return;}
                 if(c!=radio_web::Click::sent){
                     finish(c==radio_web::Click::ambiguous?Result::ambiguous:Result::missing);return;
                 }

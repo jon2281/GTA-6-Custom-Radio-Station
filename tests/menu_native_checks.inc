@@ -178,6 +178,47 @@ static int check_stations_page(fm::menu::Actions a,std::map<std::string,std::str
     REQUIRE(change("src.2",1) && switched=="stream:2 on" && row("src.2").current==1);
     REQUIRE(change("list") && has("sources.open") && !has("src.0") && (row("sources.open").flags & NativeRow::focus));
     p.close();
+    int reads=0,saves=0,refreshes=0;
+    std::string picked;
+    a.tuning=[](){return std::vector<SourceRow>{{"spotify","Spotify","Music player",true},{"stream:2","Jazz FM","A stream.",false}};};
+    a.tune_source=[&](const std::string& id){picked=id;return "Selected";};
+    a.preview_stream=[&]()->std::pair<std::string,LocalMove>{
+        ++reads;
+        return {"Station\nexample.test",[&](){++saves;return "Added";}};
+    };
+    a.refresh_streams=[&](){++refreshes;return "Loaded";};
+    p.open(a);p.tab(1);
+    REQUIRE(change("sources.open") && has("tune.1") && has("stream.paste") && has("stream.refresh"));
+    REQUIRE(row("src.1").section=="SHOW IN CUSTOM" && row("tune.1").section=="PLAY ON CUSTOM");
+    REQUIRE(change("tune.1") && picked=="stream:2" && switched=="stream:2 on");
+    REQUIRE(change("tune.0") && picked=="spotify");
+    REQUIRE(change("stream.paste") && reads==1 && !saves && has("stream.cancel") && has("stream.save"));
+    REQUIRE(change("stream.cancel") && !saves && !has("stream.save"));
+    REQUIRE(change("stream.paste") && change("stream.save") && saves==1 && reads==2 && !has("stream.save"));
+    REQUIRE(change("stream.refresh") && refreshes==1 && saves==1);
+    REQUIRE(change("list") && has("sources.open") && !has("tune.0"));
+    p.close();
+    for(int i=0;i<250;++i)sources.push_back({"item"+std::to_string(i),"Station "+std::to_string(i),"On the wheel",true});
+    a.tuning=[&]{return sources;};
+    p.open(a);p.tab(1);
+    REQUIRE(change("sources.open") && !has("sources.prev") && has("sources.next"));
+    size_t tunes=0,switches=0,pages=0;
+    for(;;){
+        REQUIRE(p.items().size()<=256 && ++pages<12);
+        for(const auto& r:p.items()){
+            if(r.id.starts_with("tune."))REQUIRE(r.id=="tune."+std::to_string(tunes++));
+            if(r.id.starts_with("src."))REQUIRE(r.id=="src."+std::to_string(switches++));
+        }
+        if(!has("sources.next"))break;
+        REQUIRE(change("sources.next") && (row("sources.prev").flags&NativeRow::focus));
+    }
+    REQUIRE(tunes==sources.size() && switches==sources.size());
+    REQUIRE(change("src.252",0) && switched=="item249 off" && !row("src.252").current);
+    for(size_t page=1;page<pages;++page)REQUIRE(change("sources.prev") && has("sources.next"));
+    REQUIRE(!has("sources.prev") && change("tune.0") && picked=="local");
+    REQUIRE(change("list") && change("sources.open") && !has("sources.prev") && has("tune.0"));
+    p.close();
+    std::cout<<"PASS paged 253 tuning choices and 253 source switches through native row budget.\n";
     data=kept;
     std::cout<<"PASS your sources page: a switch per source, its id to source_set, back to the tab.\n";
     return 0;
@@ -500,8 +541,26 @@ static int check_native_radio(bool stations_only=false){
     }
     REQUIRE(controls==std::vector<std::string>({"PRESET","CONTROLLER - RADIO WHEEL","KEYBOARD SHORTCUTS"}));
     REQUIRE(advanced==std::vector<std::string>({"GROUPS","AUDIO","PLAYBACK","YOUTUBE","SPOTIFY","SPOTIFAST / SOLOIST","APPLE MUSIC","TIDAL","CONTROLLER - ANYTIME"}));
-    if(n.items().size()!=size_t(expected+10))std::fprintf(stderr,"native rows: %zu\n",n.items().size());
-    REQUIRE(n.items().size()==size_t(expected+10));
+    const auto deskActions=std::count_if(n.items().begin(),n.items().end(),[](const NativeRow& r){
+        return r.id=="nina.open" && r.label=="DJ Nina & AI Desk >" && r.kind==NativeRow::action &&
+               r.section=="DJ & NEWS" && r.tab=="PLAYBACK" && !(r.flags&NativeRow::child);
+    });
+    REQUIRE(deskActions==1);
+    const auto latestChoices=std::count_if(n.items().begin(),n.items().end(),[](const NativeRow& r){
+        return r.id=="nina.latest" && r.label.starts_with("Latest drafts") && r.kind==NativeRow::choice &&
+               r.section=="DJ & NEWS" && r.tab=="PLAYBACK" && !(r.flags&NativeRow::child);
+    });
+    REQUIRE(latestChoices==1);
+    const auto deskSwitches=std::count_if(n.items().begin(),n.items().end(),[](const NativeRow& r){
+        return (r.id=="nina.quick" || r.id=="nina.draft" || r.id=="nina.rewind" || r.id=="nina.try" || r.id=="nina.keep") && r.kind==NativeRow::toggle &&
+            r.section=="DJ & NEWS" && r.tab=="PLAYBACK" && !(r.flags&NativeRow::child);
+    });
+    REQUIRE(deskSwitches==2);
+    REQUIRE(std::none_of(n.items().begin(),n.items().end(),[](const NativeRow& r){
+        return r.id=="nina.rewind" || r.id=="nina.try" || r.id=="nina.keep";
+    }));
+    if(n.items().size()!=size_t(expected+10+deskActions+deskSwitches+latestChoices))std::fprintf(stderr,"native rows: %zu\n",n.items().size());
+    REQUIRE(n.items().size()==size_t(expected+10+deskActions+deskSwitches+latestChoices));
     REQUIRE(change("key_vol_down") && change("record") && n.input("[",false,true) && change("save"));
     REQUIRE(change("key_vol_up") && change("record") && n.input("]",false,true) && change("save"));
     REQUIRE(command(8,"key_vol_up") && data["key_vol_up"]=="=" && data["key_vol_down"]=="[");

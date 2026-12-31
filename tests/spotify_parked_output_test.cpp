@@ -276,8 +276,8 @@ static std::vector<int16_t> walk(bool guarded) {
 
 static void ignitionLevels() {
     using namespace mock;
-    for(unsigned duration : {3000u,4000u,7000u}) {
-        d={};d.available=480*765;
+    for(unsigned duration : {3000u,4000u,6000u,7000u,19000u}) {
+        d={};d.available=480*(duration/10+65);
         fm::SpotifyParkedOutput out;
         fm::IgnitionLevel level;
         level.begin(true,0);
@@ -294,8 +294,10 @@ static void ignitionLevels() {
             if(i<(500+16)*480*2)CHECK(d.audio[i]==0);
             CHECK(std::abs(int(d.audio[i]))<=960); // .50 * .08 * 24000
         }
-        if(duration>6000)CHECK(d.audio.back()==-960);
-        else CHECK(d.audio.back()==0);
+        if(duration>=fm::IgnitionLevel::wait_ms+fm::IgnitionLevel::fallback_ms)
+            CHECK(d.audio.back()==-960);
+        else if(duration<=fm::IgnitionLevel::wait_ms)CHECK(d.audio.back()==0);
+        else CHECK(d.audio.back()<0 && d.audio.back()>-960);
         out.close();
         level.handoff(duration);
         float prev=0;
@@ -322,7 +324,7 @@ static void ignitionLevels() {
     const auto a=walk(false),b=walk(true);
     CHECK(a==b && a.size()==615*480*2);
     CHECK(std::any_of(a.begin(),a.end(),[](int16_t x){return x!=0;}));
-    std::printf("PASS silent 3s/4s ignition, 7s bounded fallback, 350ms fade, ducking and early exit. %zu parked stereo frames identical.\n",a.size()/2);
+    std::printf("PASS silent 3s/4s ignition, 6s/7s/19s bounded fallback, 350ms fade, ducking and early exit. %zu parked stereo frames identical.\n",a.size()/2);
 }
 
 int main() {

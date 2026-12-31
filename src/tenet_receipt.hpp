@@ -4,7 +4,7 @@
 
 namespace fm::tenet_media {
 // A missing session is distinct from an ambiguous, invalid, or failed enumeration.
-// One observational retry after an accepted RadioWeb seek, never an extra command.
+// One bounded observation window after an accepted RadioWeb seek. No extra seek.
 enum class Lookup { unknown, absent, ambiguous, invalid, selected };
 // A selected WinRT session may close immediately after enumeration.
 // Retire it through the same cleanup path as a missing session.
@@ -17,7 +17,15 @@ bool read_identity(const Session& s,std::wstring& id) noexcept {
     return !id.empty();
 }
 struct Gap {
-    static constexpr unsigned yield_ms = 20;
+    // A seek near a track boundary left the Windows session list briefly empty
+    // even after our first check. Recheck absence only. Budget includes wall time.
+    static constexpr unsigned delay(unsigned tries,Lookup last,uint64_t now,
+                                    uint64_t started,uint64_t accepted,bool allowed) noexcept {
+        if(!allowed || last!=Lookup::absent || !accepted || now<started ||
+           started<accepted || tries>=3 || now-started>=145 || now-accepted>=440)return 0;
+        const unsigned d=tries==0?20u:tries==1?32u:40u;
+        return now-started+d<=145 && now-accepted+d<=440?d:0;
+    }
     bool used = false;
     bool current(const Verification& receipt, uint64_t now, uint64_t generation,
                  uint32_t activation, unsigned song, bool stable) const noexcept {

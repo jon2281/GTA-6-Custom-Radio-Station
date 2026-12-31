@@ -12,7 +12,6 @@
 #include <limits>
 
 namespace vicehome {
-inline constexpr char artName[]="vice_air_now_playing_533";
 inline constexpr char rowName[]="IMG_ViceAirNowPlaying";
 using Bytes=std::vector<uint8_t>;
 enum class Layout { other, installed, conflict, format, mismatch, occupied, unsafe, memory, pending, unsupported, disabled };
@@ -164,6 +163,8 @@ inline Layout edit(std::span<const uint8_t> in,Bytes& out,bool request,bool* act
     const auto image=controls?named(check,buttons::imageName):where;
     if(!image || !value(check,child(check,image,"TiledTextureId"),artName))return Layout::unsafe;
     if(controls){
+        const auto binding=child(check,image,"BindingSet");
+        if(!binding || !buttons::validFrameBinding(check,binding))return Layout::unsafe;
         if(!value(check,flags,buttons::gridNav) ||
            !value(check,navFlags(check,where),buttons::baseNav))return Layout::unsafe;
         const auto stack=named(check,buttons::stackName);

@@ -1311,6 +1311,20 @@ fn after_providers(settings: u32, provider: Option<u32>) -> u32 {
 #[cfg(not(test))]
 unsafe extern "C" {
     fn cr_vise_route(entry: *const u8) -> usize;
+    fn cr_vise_owns(at: usize) -> bool;
+}
+/// VISE 1.2 and newer detour the Settings screen's tabs, rows and update for their native Settings Pages. A function
+/// whose entry is VISE's jump is chained: the radio's detour goes in front, and both pass the call on untouched
+/// unless their own page is the one opening.
+fn vise_owned(at: usize) -> bool {
+    #[cfg(not(test))]
+    // SAFETY: the verifier reads code bytes under a fault guard.
+    unsafe { cr_vise_owns(at) }
+    #[cfg(test)]
+    {
+        let _ = at;
+        false
+    }
 }
 fn verified_route(entry: &[u8]) -> usize {
     if entry.len() != 16 {
@@ -1456,6 +1470,12 @@ pub fn install(base: usize, have_dictionary: bool, use_api: bool) {
         if actual != expected {
             if let Some(route) = shared_route(rva, actual, verified_route) {
                 via_vise = Some(route);
+                continue;
+            }
+            if rva != crate::native_screen::RVA_UI_COMMAND && vise_owned(base + rva) {
+                crate::log(&format!(
+                    "pause entries: {name} is hooked by VISE (its Settings Pages); hooking in front of it"
+                ));
                 continue;
             }
             SHARED_UI.store(true, Ordering::Release);

@@ -43,6 +43,12 @@ struct StationPicture {
     std::string name;
     uint64_t asset = 0;      // the key the station's place on the wheel asks for (that of the picture's name)
     bool done = false;       // loaded, or its fallback (Custom's logo) bound
+    int extra = 0;
+    TilePlayer player = TilePlayer::none;
+    uint64_t bound = 0;
+    WheelCover album;
+    WheelCover::Image last;
+    bool bind_warning = false;
 };
 std::vector<StationPicture> g_stations;
 int g_station_failed = 0;
@@ -253,7 +259,7 @@ void show(bool off, const WheelCover::Image& cover,bool web)
     }
     if(!off && want && cover){
         const bool changed=cover!=g_wheel_cover.displayed;
-        if(const auto current=g_wheel_cover.prepare(g_ui,cover)){
+        if(const auto current=g_wheel_cover.prepare(g_ui,cover,g_bound)){
             if(changed)LOG("vice-wheel: %s cover uploaded",web?"YouTube Music":"Spotify");
             want=current;
         }
@@ -274,8 +280,8 @@ void show(bool off, const WheelCover::Image& cover,bool web)
         return;
     }
     if (!g_bound) LOG("logo: Custom's logo comes from VISE's pictures");
-    if(want==g_wheel_cover.key)LOG("vice-wheel: cover bound to Custom");
-    else if(g_bound && g_bound==g_wheel_cover.key)LOG("vice-wheel: station logo restored");
+    if(want==g_wheel_cover.key)LOG("vice-wheel: cover bound to Custom, revision %u",g_wheel_cover.serial);
+    else if(g_wheel_cover.owns(g_bound))LOG("vice-wheel: station logo restored");
     g_bound = want;
 }
 
@@ -328,7 +334,40 @@ bool logo_pictures_start(LogFn log, const std::wstring& logo, const std::wstring
     return true;
 }
 
-std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::wstring>& logos)
+// One stable alias per dedicated player. The backing picture (including a
+// user's own logo) must have a different key from its alias. Non-player
+// stations keep exactly their original asset IDs and file loading path.
+static std::vector<uint64_t> station_keys(const std::wstring& dir, const std::vector<std::wstring>& logos,
+                                          const std::vector<TilePlayer>& players)
+{
+    std::vector<uint64_t> keys(logos.size(),0);
+    g_stations.clear();
+    g_stations.reserve(logos.size());   // Picture::name uses each entry's string
+    for(size_t i=1;i<logos.size();++i){
+        const bool own=!logos[i].empty() && GetFileAttributesW(logos[i].c_str())!=INVALID_FILE_ATTRIBUTES;
+        const auto player=i<players.size() ? players[i] : TilePlayer::none;
+        if(!own && (player==TilePlayer::none || !g_custom))continue;
+        auto& s=g_stations.emplace_back();
+        s.extra=int(i);
+        s.player=player;
+        s.name="gta6cr_station_"+std::to_string(i);
+        if(own){
+            s.p.source=logos[i];
+            s.p.file=dir+L"station-"+std::to_wstring(i)+L".jpg";
+            s.p.name=s.name.c_str();
+            DeleteFileW(s.p.file.c_str());
+        }
+        s.asset=player==TilePlayer::none ? ui_texture_key(s.name)
+                                         : ui_texture_key("vice_air_tile_"+std::to_string(i));
+        keys[i]=s.asset;
+    }
+    g_station_failed=0;
+    if(!g_stations.empty())g_started=true;
+    return keys;
+}
+
+std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::wstring>& logos,
+                                             const std::vector<TilePlayer>& players)
 {
     if (log) g_log = log;
     HMODULE core = GetModuleHandleW(L"vise_core.dll");
@@ -338,30 +377,48 @@ std::vector<uint64_t> logo_pictures_stations(LogFn log, const std::vector<std::w
     std::wstring root(path);
     root = root.substr(0, root.find_last_of(L"\\/"));
     const std::wstring dir = scripts_folder(root) + L"\\gta6-custom-radio-logo\\";
-    std::vector<uint64_t> keys(logos.size(), 0);
-    g_stations.clear();
-    g_stations.reserve(logos.size());   // Picture::name points into each entry's own string: no moves after this
-    for (size_t i = 1; i < logos.size(); ++i) {
-        if (logos[i].empty() || GetFileAttributesW(logos[i].c_str()) == INVALID_FILE_ATTRIBUTES) continue;
-        StationPicture& s = g_stations.emplace_back();
-        s.name = "gta6cr_station_" + std::to_string(i);
-        s.p.source = logos[i];
-        s.p.file = dir + L"station-" + std::to_wstring(i) + L".jpg";
-        s.p.name = s.name.c_str();
-        s.asset = ui_texture_key(s.name);   // what VISE keys the picture by
-        DeleteFileW(s.p.file.c_str());      // made again from the station's logo, which may have changed
-        keys[i] = s.asset;
-    }
-    g_station_failed = 0;
-    if (!g_stations.empty()) g_started = true;
-    return keys;
+    return station_keys(dir,logos,players);
 }
 
 bool logo_pictures_failed() { return g_started && g_ui_off; }
 
-void logo_off_tick(double dt, bool off, const WheelCover::Image& cover,bool web)
+static void show_album(StationPicture& s)
+{
+    // Reuse the exact fallback picture. No extra copy of the bundled logo.
+    if(!s.p.source.empty() && !s.p.failed && !load(s.p) && !s.p.failed)return;
+    const auto fallback=s.p.key ? s.p.key : g_custom && load(g_on) ? g_on.key : 0;
+    if(!fallback)return;
+    const auto key=s.last ? s.album.prepare(g_ui,s.last,s.bound,s.name) : 0;
+    const auto want=key ? key : fallback;
+    if(want==s.bound)return;
+    const auto st=g_ui.picture_bind(g_ui.ctx,s.asset,want);
+    if(st==VISE_ERR_UNAVAILABLE)return; // retry without uploading the pixels again
+    const char* label=s.player==TilePlayer::youtube ? "YouTube Music" : "Spotify";
+    if(st!=VISE_OK){
+        if(!s.bind_warning)LOG("vice-wheel: %s tile %d bind failed (%d)",label,s.extra,int(st));
+        s.bind_warning=true;
+        if(key){
+            s.album.failed=s.last;
+            s.album.displayed.reset();
+            if(s.bound!=fallback && g_ui.picture_bind(g_ui.ctx,s.asset,fallback)==VISE_OK)s.bound=fallback;
+        }
+        return;
+    }
+    s.bind_warning=false;
+    if(key)LOG("vice-wheel: %s cover bound to tile %d, revision %u",label,s.extra,s.album.serial);
+    else LOG("vice-wheel: %s tile %d using %s logo",label,s.extra,s.p.key?"station":"Custom");
+    s.bound=want;
+}
+
+void logo_off_tick(double dt, bool off, const WheelCover::Image& cover,bool web,int extra,bool covers)
 {
     if (!g_started || g_ui_off) return;
+    // A quick switch may happen between two UI updates. Keep each app's
+    // latest confirmed cover in memory, never copy it into another tile.
+    for(auto& s:g_stations)if(s.player!=TilePlayer::none){
+        if(!covers)s.last.reset();
+        else if(extra==s.extra && s.player==tile_player(1,web))s.last=cover;
+    }
     g_timer -= dt;
     if (g_timer > 0) return;
     g_timer = 0.25;
@@ -371,9 +428,11 @@ void logo_off_tick(double dt, bool off, const WheelCover::Image& cover,bool web)
         g_ui_wait = 2.0;
         if (!get_ui()) return;
     }
-    if (g_custom) show(off,cover,web);
+    if (g_custom) show(off || extra>0,extra==0 && covers ? cover : nullptr,web);
+    if(g_ui_off)return;
     // The stations of your own: one picture each (once). One VISE can't take shows Custom's logo instead.
     for (StationPicture& s : g_stations) {
+        if(s.player!=TilePlayer::none){show_album(s);continue;}
         if (s.done) continue;
         if (load(s.p)) {
             s.done = true;
@@ -391,15 +450,33 @@ void logo_off_tick(double dt, bool off, const WheelCover::Image& cover,bool web)
     }
 }
 
+bool logo_player_frame(int slot,uint64_t& alias,uint64_t& frame)
+{
+    alias=frame=0;
+    if(!g_started || !g_ui_ok || g_ui_off || slot<0)return false;
+    if(slot==0){
+        if(!g_custom || !g_bound)return false;
+        alias=kCustomLogoAsset;frame=g_bound;return true;
+    }
+    for(const auto& s:g_stations)if(s.extra==slot){
+        if(s.player==TilePlayer::none || !s.bound)return false;
+        alias=s.asset;frame=s.bound;return true;
+    }
+    return false;
+}
+
 void logo_off_stop()
 {
     if (!g_started) return;
     g_started = false;
     if (!g_ui_ok) return;
     for (StationPicture& s : g_stations) {
-        if (s.p.failed && s.done) g_ui.picture_bind(g_ui.ctx, s.asset, 0);
+        if(s.player!=TilePlayer::none){
+            if(s.bound && g_ui.picture_bind(g_ui.ctx,s.asset,0)!=VISE_OK)continue;
+            s.album.release(g_ui);
+        }else if (s.p.failed && s.done) g_ui.picture_bind(g_ui.ctx, s.asset, 0);
         if (s.p.key && g_ui.picture_release(g_ui.ctx, s.p.key) == VISE_OK) s.p.key = 0;
-        if (!s.p.key) DeleteFileW(s.p.file.c_str());
+        if (!s.p.key && !s.p.file.empty()) DeleteFileW(s.p.file.c_str());
     }
     g_stations.clear();
     if (!g_custom) return;

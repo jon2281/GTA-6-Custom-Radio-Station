@@ -345,6 +345,10 @@ void game_feed_end_parked(bool resume_native, int feed)
     if (resume_native && !F.parked.active) return;
     const uint64_t at = F.parked.cursor;
     if (resume_native && (F.live || F.playlist) && g_on.load() && at >= F.flush_at && at <= F.written && F.written - at <= kTooOld) {
+        // A decoder can start exactly at the return cursor. In that case it
+        // would ramp down from the *previous* stream's last gain for 5 ms,
+        // even though ignition deliberately handed back a silent first block.
+        if (F.live && F.spotify_gain.load()==0.f) F.last_gain=0.f;
         F.flush_at = at;   // Custom's voices go on from here (none was further: they got nothing while parked)
         F.parked = {false, at, GetTickCount64()};
     } else {

@@ -19,6 +19,11 @@ static int check_paired_prompts(const fs::path& root){
             o.controls=controls_list(true,false,2);
             const auto& r=o.controls;
             REQUIRE(r.size()==10 && controls_list(false,true,1).size()==8);
+            const auto live=controls_list(true,false,3,true);
+            REQUIRE(live.size()==5 && controls_list(true,false,1,true).size()==3);
+            REQUIRE(live[1].action=="Next source" && live[1].keyboard=="=" && live[1].buttons==(xbox?"X":"Square"));
+            REQUIRE(live[2].action=="Previous source" && live[2].keyboard=="-" && live[2].pad_note=="HOLD 0.8S");
+            for(const auto& row:live) REQUIRE(row.action.find("Seek")==std::string::npos && row.action.find("Repeat")==std::string::npos);
             const char* keys[]={"P","=","-","O","U","0","9",".",",","["};
             const char* xb[]={"RS","X","X","RT","LT","Y","B","Menu","View",""};
             const char* ps[]={"R3","Square","Square","R2","L2","Triangle","Circle","Options","Create",""};
@@ -76,6 +81,9 @@ static int check_paired_prompts(const fs::path& root){
     REQUIRE(map[0].pad_note=="HOLD 1.5S" && map[5].buttons.empty() && map[5].keyboard=="0");
     g_cfg=parse_config(ini+"controls_preset=keyboard\n");
     for(const auto& hint:controls_list(true,false,2))REQUIRE(hint.buttons.empty());
+    for(const auto& hint:controls_list(true,false,2,true)){
+        REQUIRE(hint.buttons.empty() && hint.action.find("song")==std::string::npos && hint.action.find("eek")==std::string::npos);
+    }
     g_cfg=parse_config(ini+"controls_preset=dualsense\n");
     for(const auto& hint:controls_list(true,false,2))REQUIRE(hint.keyboard.empty());
     g_cfg=parse_config(ini+"button_names=playstation\n");

@@ -1,4 +1,5 @@
 #pragma once
+#include "vice_home_keys.hpp"
 #include <vise/game_ui.hpp>
 #include <array>
 #include <cstddef>
@@ -34,8 +35,13 @@ inline KeyFor gameKey(GetPrefix read,void* owner){
 // directly under that name while using aliases. Publish a complete frame
 // to a DIFFERENT resource first, then repoint the private asset in one call.
 struct LiveFrames {
-    static constexpr const char* names[]={"vice_air_strip_538_a","vice_air_strip_538_b","vice_air_strip_538_c"};
-    struct Page { uint64_t expected=0,owned=0,retired=0; };
+    static constexpr auto& names=frameNames;
+    struct Page {
+        uint64_t expected=0,owned=0,retired=0;
+        uint64_t recheck=0,previousSerial=0;
+        unsigned refused=0;
+        bool pending=false;
+    };
     std::array<Page,3> pages{};
     uint64_t alias=0;
     int active=-1;
@@ -60,11 +66,43 @@ struct LiveFrames {
         alias=a;
         return true;
     }
+    // A bind is only a routing receipt. After a grace period, ask the
+    // supported VISE release API about *our previous* picture, never an
+    // active alias or a game asset. Keep a busy picture out of circulation.
+    // One check per tick at most, then back off to one every five seconds.
+    enum class State { none,free,busy,held,lateFree,unsupported };
+    struct Receipt { State state; uint64_t serial; uint64_t age; unsigned slot; };
+    Receipt probe(const vise_gameui_api_v1& ui,uint64_t now){
+        if(!bound || !alias || fallback || !ui.ctx || !ui.picture_release)return {};
+        for(size_t i=0;i<pages.size();++i){
+            auto& page=pages[i];
+            if(int(i)==active || !page.owned || !page.pending || now<page.recheck ||
+               now<page.retired || now-page.retired<coolMs)continue;
+            const auto status=ui.picture_release(ui.ctx,page.owned);
+            auto age=now-page.retired;
+            State note=State::none;
+            if(status==VISE_OK || status==VISE_ERR_NOT_FOUND){
+                note=page.refused>1?State::lateFree:State::free;
+                page.owned=0;page.pending=false;page.refused=0;
+            }else if(status==VISE_ERR_UNAVAILABLE){
+                if(page.refused==0)note=State::busy;
+                else if(page.refused==1)note=State::held;
+                if(page.refused<3)++page.refused;
+                page.recheck=now+(page.refused==1?600u:page.refused==2?1500u:5000u);
+            }else{
+                // An older host may report a capability error. Fall back to
+                // the original time-based reuse policy on that host only.
+                note=State::unsupported;page.pending=false;page.refused=0;
+            }
+            return {note,page.previousSerial,age,unsigned(i)+1};
+        }
+        return {};
+    }
     int available(uint64_t now)const{
         for(int n=1;n<=3;n++){
             int i=(active+n)%3;
             const auto& page=pages[i];
-            if(i!=active && (!page.retired || (now>=page.retired && now-page.retired>=coolMs)))return i;
+            if(i!=active && !page.pending && (!page.retired || (now>=page.retired && now-page.retired>=coolMs)))return i;
         }
         return -1;
     }
@@ -95,7 +133,7 @@ struct LiveFrames {
         return Result::direct;
     }
     Result show(const vise_gameui_api_v1& ui,const uint8_t* rgba,uint32_t width,uint32_t height,
-                size_t len,uint64_t now,uint64_t& key){
+                size_t len,uint64_t now,uint64_t& key,bool inspect=false){
         if(!alias || fallback)return Result::direct;
         const int next=available(now);
         if(next<0)return Result::busy;
@@ -107,7 +145,12 @@ struct LiveFrames {
         page.owned=uploaded;
         const auto b=ui.picture_bind(ui.ctx,alias,uploaded);
         if(b!=VISE_OK)return failed(ui,int(b));
-        if(active>=0)pages[active].retired=now;
+        if(active>=0){
+            auto& old=pages[active];
+            old.retired=now;old.recheck=now+coolMs;old.previousSerial=serial;
+            old.pending=inspect;old.refused=0;
+        }
+        page.pending=false;page.refused=0;page.retired=0;
         active=next;
         bound=true;
         errors=0;

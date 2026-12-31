@@ -131,6 +131,58 @@ static void pass(int voice,int bank){
     REQUIRE(seen.size()==32 && fs::file_size(cursor_file)==44);
     std::cout<<"32 exact routes and PCM mixes with host "<<voice<<", bank "<<bank<<"\n";
 }
+static void check_picks(){
+    const auto sample=root/"picked.pcm";
+    std::vector<int16_t> pcm(9103,1250);
+    {
+        std::ofstream out(sample,std::ios::binary);
+        REQUIRE(out.write(reinterpret_cast<const char*>(pcm.data()),pcm.size()*2));
+    }
+    std::atomic<int> heard=0,calls=0;
+    std::atomic<bool> wrongThread=false;
+    const DWORD caller=GetCurrentThreadId();
+    auto select=[&](bool rewind,std::vector<int16_t>& out){
+        if(GetCurrentThreadId()==caller)wrongThread=true;
+        calls.fetch_add(1);
+        out=pcm;
+        return rewind?2301:2302;
+    };
+    auto complete=[&](){if(GetCurrentThreadId()==caller)wrongThread=true;++heard;};
+    REQUIRE(host.start(base.wstring(),100,19,select,complete));
+    REQUIRE(host.voice(3)==3);
+    REQUIRE(host.rewind_line(2,true));
+    play_file(sample,0,2301,true);
+    REQUIRE(!heard&&calls==1);
+    REQUIRE(host.rewind_line(2,true));
+    play_file(sample,0,2301);
+    const auto until=GetTickCount64()+2500;
+    while(!heard && GetTickCount64()<until)Sleep(2);
+    REQUIRE(heard==1 && calls==2 && !wrongThread);
+    REQUIRE(host.speak(false,3)>=301);play_file(sample,0,2302);
+    host.close();
+    REQUIRE(heard==2 && calls==3 && !wrongThread);
+    // A non-Nina rewind and a dedicated post-news return stay on stock routing.
+    REQUIRE(host.start(base.wstring(),100,19,select,complete));
+    REQUIRE(host.rewind_line(1));
+    auto finish=[&](){
+        const auto end=GetTickCount64()+5000;
+        while(!host.begin_block()){REQUIRE(host.busy()&&GetTickCount64()<end);Sleep(1);}
+        REQUIRE(host.started_take()!=0);
+        while(host.busy()){
+            float frame[2]={0,0};host.mix(frame,1.f);
+        }
+        REQUIRE(host.finished_take()>0);
+    };
+    finish();
+    REQUIRE(host.speak(true,3)<0);finish();
+    REQUIRE(host.speak(false,3,0,true,false,true)==2190);finish();
+    REQUIRE(host.speak(false,3,27,true,true)==27);finish();
+    host.close();
+    REQUIRE(calls==3 && heard==2);
+    REQUIRE(host.start(base.wstring(),100,19,[](bool,std::vector<int16_t>&)->int{throw std::runtime_error("missing");},complete));
+    REQUIRE(host.rewind_line(1,true));finish();host.close();REQUIRE(heard==2);
+    std::cout<<"PASS voice worker only, one receipt after full mix, interrupted retry, stock routing and missing pick fallback.\n";
+}
 static void run(const fs::path& source){
     root=fs::current_path()/("nina-test-"+std::to_string(GetCurrentProcessId())+"-"+std::to_string(GetTickCount64()));
     REQUIRE(fs::create_directory(root));scratch=true;
@@ -149,6 +201,8 @@ static void run(const fs::path& source){
         for(int n=1;n<=100;++n)fixture(dir/numbered("general",n),0);
         for(int n=1;n<=40;++n)fixture(dir/numbered("news",n),0);
     }
+    check_picks();
+    if(fs::exists(cursor_file))fs::remove(cursor_file);
     pass(0,0);
     fs::rename(root/"dj",root/"hidden");
     pass(1,1);

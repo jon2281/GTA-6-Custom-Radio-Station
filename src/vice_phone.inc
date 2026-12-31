@@ -100,7 +100,9 @@ bool service_music_phone(const vise::game::NativeInvoker& inv,vise::NativeHandle
     auto cmd=phone_ui.poll(allowed,g_pad_now,now,focused,transportOwned);
     if(phone_ui.opened)fm::radio_web::phone_scan_until.store(now+1100);
     if(phone_start.ticket){
-        phone_start.poll(inv,veh,ped,car,allowed && focused,now);
+        // A newly opened browser may briefly take focus. The pending cold
+        // request is suspended until this same phone is focused again.
+        phone_start.poll(inv,veh,ped,car,allowed && (focused || (phone_start.opening && phone_ui.paused_since)),now);
         // One tap means one transport action, including the completion frame.
         cmd=Act::none;
     }

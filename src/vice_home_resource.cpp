@@ -19,6 +19,7 @@ std::atomic_bool enabled{};
 std::atomic_bool controlsRequested{},controlsReady{};
 std::atomic_uint count{},inRead{},layouts{},landmarks{};
 std::atomic<Layout> result{Layout::disabled};
+std::atomic<Geometry> dimensions{Geometry{}};
 
 // Only the public, known UI loader for this specific offline build. Refuse
 // a different reader, an existing mod at the entry, or any uncertainty.
@@ -59,6 +60,7 @@ uint64_t withRow(void* loader,void* output,const uint8_t* bytes,int length,uint6
     const bool apply=status==Layout::installed && !edited.empty();
     const auto rc=apply ? original(loader,output,edited.data(),int(edited.size()),u,v)
                         : original(loader,output,bytes,length,u,v);
+    dimensions.store(apply && active?measureRow(edited):Geometry{},std::memory_order_release);
     controlsReady.store(apply && active,std::memory_order_release);
     result.store(status,std::memory_order_release);
     ++count;
@@ -86,6 +88,7 @@ bool start(bool buttons) noexcept {
     activeSite=p;
     return true;
 }
+Geometry geometry() noexcept {return dimensions.load(std::memory_order_acquire);}
 Report report() noexcept {
     const auto n=count.load(std::memory_order_acquire);
     return {result.load(std::memory_order_acquire),n,layouts.load(),landmarks.load()};

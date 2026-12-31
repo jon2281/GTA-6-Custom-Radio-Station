@@ -547,8 +547,12 @@ private:
         if(idle || !v.cover || !thumbnail(p,*v.cover))p.record(40,38);
         if(dock){
             constexpr auto x=[](float u){return u*float(stripWidth)/744.f;};
-            p.text(82,36,433,37,idle?ink.muted:ink.ink,v.title,true,gp::StringAlignmentNear,
+            // The cover and both lines belong to one committed frame.
+            // Keep controls at the exact native focus positions.
+            const bool byline=!idle && !v.artist.empty() && v.artist!=v.title;
+            p.text(82,byline?21.f:36.f,433,byline?32.f:37.f,idle?ink.muted:ink.ink,v.title,true,gp::StringAlignmentNear,
                    v.title.find(' ')<12?gp::StringTrimmingEllipsisWord:gp::StringTrimmingEllipsisCharacter);
+            if(byline)p.text(83,54,432,25,ink.muted,v.artist,false,gp::StringAlignmentNear);
             p.line(x(480),15,x(480),61,2,ink.rule);
             skip(x(522),-1);
             toggle(x(612));
