@@ -13,13 +13,15 @@
 </p>
 <p align="center">One ZIP for first installs and updates · <a href="https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.4">Release notes and checksum</a></p>
 
-<p align="center"><a href="https://github.com/jon2281/Vice-Rewind-Source">Vice Rewind</a> · <a href="https://github.com/jon2281/Vodka-Presence">Vodka Presence</a> · <a href="https://github.com/jon2281">All projects</a></p>
+<p align="center"><a href="#first-drive">First drive</a> · <a href="#phone-controls">Phone controls</a> · <a href="NEXT.md">What we’re testing</a> · <a href="NEXT.md#roadmap">Roadmap</a></p>
+
+**In R5.4** · 28 recorded DJ Nina guest spots, smoother transitions between songs and revised local reports. To hear a sample, open **Studio → ViceAirStudio.exe** from the extracted ZIP and choose **Listen**.
 
 ## First drive
 
-You need a working Windows runner with [VISE](https://github.com/letilav0/VISE/releases) enabled and .NET Framework 4.8. The phone player, After Hours, two hosts and optional DJ Nina are included.
+Use a Windows runner with [VISE](https://github.com/letilav0/VISE/releases) enabled and .NET Framework 4.8. The phone player, After Hours, two hosts and optional DJ Nina are included.
 
-**Pause menu** · R5.4 recognizes VISE 1.1.0 for menu ordering. Support for the VISE 1.2.0 layout is in testing.
+**Pause menu** · R5.4 recognizes VISE 1.1.0 for menu ordering. See [test notes for newer VISE versions](NEXT.md).
 
 1. **Extract** the entire ZIP outside the runner folder. Close the game and runner.
 2. Open **Vice Air Setup.exe**. Select **Browse…**, choose your runner or launcher, and click **Install or update**. Keep **DJ Nina** checked to hear her. Setup preserves settings, favorites and mixes.
@@ -29,28 +31,9 @@ You need a working Windows runner with [VISE](https://github.com/letilav0/VISE/r
 
 [Player setup](docs/README.md#choose-a-source) · [Installation and rollback](setup/README.md) · [Optional Discord activity](https://github.com/jon2281/Vodka-Presence)
 
-### Want the music to rewind with your drive?
+<a name="phone--controls"></a>
 
-[**Vice Rewind 5.2 Preview**](https://github.com/jon2281/Vice-Rewind-Source#install) is a separate, optional mod for offline Story Mode. Its ZIP includes an R5.4 add-on for same-song sync, a Rewind Settings menu and 68 optional DJ Nina recordings. Install R5.4 first, then follow the two-folder guide. Keep your original radio plug-in as a backup. You can use the standard radio on its own.
-
-## New in R5.4
-
-**DJ Nina** joins the regular presenters with 28 recorded lines, including reactions to the drive and your saved songs. Hear a sample right away by opening **Studio → ViceAirStudio.exe** from the extracted ZIP and pressing **Listen**. You can leave Studio closed while driving.
-
-**Smoother song changes.** Brief reconnect messages no longer take the DJ’s turn. A new check reduces leftover boost when a louder song follows a quiet one. The reporter and Studio hosts also have 28 updated readings of *Leonida*.
-
-[When Nina speaks](docs/dj-nina.md) · [What we tested and what’s next](docs/ROADMAP.md)
-
-## Create your own breaks
-
-![Vice Air Studio showing the script for The high note, Listen and Import WAV](docs/studio.png)
-
-**Just want the radio?** Leave **DJ Nina** checked in Setup. Her recordings play without Ollama. To write jokes, use a CPU or a supported GPU. Our optional Qwen voice tool requires NVIDIA CUDA.
-
-[What works on my PC?](Studio/README.md#hardware-recommendations) · [Studio setup](Studio/README.md) · [Meet Nina’s desk](docs/dj-nina.md#ninas-desk)
-
-## Phone & controls
-
+## Phone controls
 
 <p align="center">
   <a href="docs/local.png"><img src="docs/local.png" alt="Play and pause on the phone" width="23%"></a>
@@ -69,12 +52,65 @@ You need a working Windows runner with [VISE](https://github.com/letilav0/VISE/r
 
 [Phone guide and mixes](docs/README.md) · [Likes, playlists and shuffle](docs/ROADMAP.md#favorites-playlists-and-shuffle) · [Optional stations and voices](docs/README.md#optional-audio) · [Report a problem](https://github.com/jon2281/Vice-Air-Radio/issues/new)
 
----
+## Optional extras
 
-[Source and credits](src/README.md) · [Testing and roadmap](docs/ROADMAP.md) · [Previous releases](https://github.com/jon2281/Vice-Air-Radio/releases) · [GPL-3.0-or-later](LICENSE)
+<a name="create-your-own-breaks"></a>
 
-## Working with this fork
+<details>
+<summary><strong>Create your own breaks in Studio</strong></summary>
+
+![Vice Air Studio showing the script for The high note, Listen and Import WAV](docs/studio.png)
+
+**Just want the radio?** Leave **DJ Nina** checked in Setup. Her recordings play without Ollama. To write jokes, use a CPU or a supported GPU. Our optional Qwen voice tool requires NVIDIA CUDA.
+
+[What works on my PC?](Studio/README.md#hardware-recommendations) · [Studio setup](Studio/README.md) · [Meet Nina’s desk](docs/dj-nina.md#ninas-desk)
+
+</details>
+
+
+<a name="want-the-music-to-rewind-with-your-drive"></a>
+
+<details>
+<summary><strong>Add music rewind and 68 more Nina recordings</strong></summary>
+
+[**Vice Rewind 5.2 Preview**](https://github.com/jon2281/Vice-Rewind-Source#install) is a separate, optional mod for offline Story Mode. Its ZIP includes an R5.4 add-on for same-song sync, a Rewind Settings menu and 68 optional DJ Nina recordings. Install R5.4 first, then follow the two-folder guide. Keep your original radio plug-in as a backup. You can use the standard radio on its own.
+
+</details>
+
+## What’s next
+
+[See the mini player, 96 recordings and guided AI writer setup](NEXT.md) · [Roadmap](NEXT.md#roadmap)
+
+These features are in testing. The ZIP above contains R5.4.
+
+
+<a name="new-in-r54"></a>
+
+<details>
+<summary><strong>R5.4 fixes and voice updates</strong></summary>
+
+**DJ Nina** joins the regular presenters with 28 recorded lines, including reactions to the drive and your saved songs. Hear a sample right away by opening **Studio → ViceAirStudio.exe** from the extracted ZIP and pressing **Listen**. You can leave Studio closed while driving.
+
+**Smoother song changes.** Brief reconnect messages no longer take the DJ’s turn. A new check reduces leftover boost when a louder song follows a quiet one. The reporter and Studio hosts also have 28 updated readings of *Leonida*.
+
+[When Nina speaks](docs/dj-nina.md) · [R5.4 testing notes](docs/ROADMAP.md)
+
+</details>
+
+
+<a name="working-with-this-fork"></a>
+
+<details>
+<summary><strong>Build from source and follow upstream changes</strong></summary>
 
 This branch contains the [R5.4 release](https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.4) based on Custom Radio v2.0.0. See the [build guide](BUILD-VICE-AIR.md), [installer](setup/README.md) and [Studio](Studio/README.md).
 
 The [phone and rewind preview](https://github.com/jon2281/GTA-6-Custom-Radio-Station/tree/preview/vice-air-5.3.8) adds support for the VISE 1.2.0 pause menu. The [Custom Radio 2.1.0 integration](https://github.com/jon2281/GTA-6-Custom-Radio-Station/tree/integration/kunaiss-2.1.0) includes that work and the [track title fix offered upstream](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/pull/175). Both are source branches for testing. For the Windows installer, use the R5.4 download above.
+
+</details>
+
+---
+
+[Source and credits](src/README.md) · [Radio test history](docs/ROADMAP.md) · [Previous releases](https://github.com/jon2281/Vice-Air-Radio/releases) · [GPL-3.0-or-later](LICENSE)
+
+[Vice Rewind](https://github.com/jon2281/Vice-Rewind-Source) · [Vodka Presence](https://github.com/jon2281/Vodka-Presence) · [All projects](https://github.com/jon2281)

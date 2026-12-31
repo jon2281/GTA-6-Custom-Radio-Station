@@ -52,7 +52,7 @@ An optional **Exit Game** pause entry requires `exit_game_menu=1` in radio.ini a
 | `show_custom` | Stations tab (**Custom on the radio wheel**) | `1` | `0` = Custom leaves the radio wheel at once and cars and places stop picking it; `1` puts it back. Only with Multiple stations on and one of your stations on the wheel. Custom then plays only your `music` folder, so those songs aren't heard while it's off. Double-tap D-pad Right goes to your first station instead. |
 | `double_tap_station` | Stations tab (**Double-tap Right goes to**) | `previous` | With Multiple stations on: `previous` = your previous station, or always one of your stations on the wheel (chosen from the tab). A station that isn't on the wheel falls back to your previous station. |
 
-Each station's own settings (name, volume, shuffle, position, group, world radios) are in its `station.ini`, and a group's in its `group.ini`. Change them on the **Stations** and **Advanced** tabs. See [Stations of your own](README.md#stations-of-your-own).
+Each station's own settings (name, volume, shuffle, position, group, world radios) are in its `station.ini`, and a group's in its `group.ini`. Change them on the **Stations** and **Advanced** tabs. See [Stations of your own](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.0.0/README.md#stations-of-your-own).
 
 ## World radios
 
@@ -205,7 +205,7 @@ If the game is set to open the radio wheel with a single **press** of D-pad Left
 
 **Plex** is configured in `plex.txt` next to `radio.ini`. It stores the server, access token, playlists/library selection and cache limit. Edit it outside the game and restart to reconnect. The game menu does not display the access token.
 
-**Subsonic** servers (Navidrome, Gonic and others) are configured in `subsonic.ini` next to `radio.ini`. It stores the server, username, password, the choice of library, shuffle and playlist sources, a bitrate limit and the cache limit. Edit it outside the game and restart to reconnect. The game menu does not display the login. See [Subsonic](README.md#subsonic-navidrome-gonic-and-others) for each key.
+**Subsonic** servers (Navidrome, Gonic and others) are configured in `subsonic.ini` next to `radio.ini`. It stores the server, username, password, the choice of library, shuffle and playlist sources, a bitrate limit and the cache limit. Edit it outside the game and restart to reconnect. The game menu does not display the login. See [Subsonic](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/blob/v2.0.0/README.md#subsonic-navidrome-gonic-and-others) for each key.
 
 | Key | Where | Default | What it does |
 | --- | --- | --- | --- |
