@@ -13,7 +13,9 @@
 </p>
 <p align="center">One ZIP for first installs and updates · <a href="https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.4">Release notes and checksum</a></p>
 
-<p align="center"><a href="#first-drive">First drive</a> · <a href="#phone-controls">Phone controls</a> · <a href="NEXT.md">What we’re testing</a> · <a href="NEXT.md#roadmap">Roadmap</a></p>
+<p align="center"><a href="#first-drive">First drive</a> · <a href="#phone-controls">Phone controls</a> · <a href="NEXT.md">R5.5 Preview</a> · <a href="NEXT.md#roadmap">Roadmap</a></p>
+
+[**Try R5.5 Preview**](https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.5-preview) · All 96 Nina recordings, a phone mini player and optional AI writer setup. [Setup and known issues](https://github.com/jon2281/GTA-6-Custom-Radio-Station/blob/vice-air/NEXT.md)
 
 **In R5.4** · 28 recorded DJ Nina guest spots, smoother transitions between songs and revised local reports. To hear a sample, open **Studio → ViceAirStudio.exe** from the extracted ZIP and choose **Listen**.
 
@@ -21,7 +23,7 @@
 
 Use a Windows runner with [VISE](https://github.com/letilav0/VISE/releases) enabled and .NET Framework 4.8. The phone player, After Hours, two hosts and optional DJ Nina are included.
 
-**Pause menu** · R5.4 recognizes VISE 1.1.0 for menu ordering. See [test notes for newer VISE versions](NEXT.md).
+**Pause menu** · R5.4 recognizes VISE 1.1.0 for menu ordering. See [newer VISE support](NEXT.md).
 
 1. **Extract** the entire ZIP outside the runner folder. Close the game and runner.
 2. Open **Vice Air Setup.exe**. Select **Browse…**, choose your runner or launcher, and click **Install or update**. Keep **DJ Nina** checked to hear her. Setup preserves settings, favorites and mixes.
@@ -77,11 +79,11 @@ Use a Windows runner with [VISE](https://github.com/letilav0/VISE/releases) enab
 
 </details>
 
-## What’s next
+## R5.5 Preview
 
 [See the mini player, 96 recordings and guided AI writer setup](NEXT.md) · [Roadmap](NEXT.md#roadmap)
 
-These features are in testing. The ZIP above contains R5.4.
+[Get the preview](https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.5-preview) for all 96 recordings in one installer. Use Vice Rewind 5.3 Preview for the 12 rewind reactions. Skip the older 5.2 radio add-on with R5.5.
 
 
 <a name="new-in-r54"></a>
@@ -105,7 +107,7 @@ These features are in testing. The ZIP above contains R5.4.
 
 This branch contains the [R5.4 release](https://github.com/jon2281/Vice-Air-Radio/releases/tag/r5.4) based on Custom Radio v2.0.0. See the [build guide](BUILD-VICE-AIR.md), [installer](setup/README.md) and [Studio](Studio/README.md).
 
-The [phone and rewind preview](https://github.com/jon2281/GTA-6-Custom-Radio-Station/tree/preview/vice-air-5.3.8) adds support for the VISE 1.2.0 pause menu. The [Custom Radio 2.1.0 integration](https://github.com/jon2281/GTA-6-Custom-Radio-Station/tree/integration/kunaiss-2.1.0) includes that work and the [track title fix offered upstream](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/pull/175). Both are source branches for testing. For the Windows installer, use the R5.4 download above.
+The [R5.5 source](https://github.com/jon2281/GTA-6-Custom-Radio-Station/tree/preview/vice-air-r5.5) matches the new prerelease. The earlier [phone and rewind preview](https://github.com/jon2281/GTA-6-Custom-Radio-Station/tree/preview/vice-air-5.3.8) adds support for the VISE 1.2.0 pause menu. The [Custom Radio 2.1.0 integration](https://github.com/jon2281/GTA-6-Custom-Radio-Station/tree/integration/kunaiss-2.1.0) includes that work and the [track title fix offered upstream](https://github.com/kunaiss/GTA-6-Custom-Radio-Station/pull/175). Both are source branches for testing. For the Windows installer, use the R5.4 download above.
 
 </details>
 
