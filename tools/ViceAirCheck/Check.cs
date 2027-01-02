@@ -11,8 +11,8 @@ using System.Web.Script.Serialization;
 [assembly:AssemblyTitle("Vice Air Check")]
 [assembly:AssemblyDescription("Check the Vice Air pause menu before updating VISE")]
 [assembly:AssemblyProduct("Vice Air Check")]
-[assembly:AssemblyVersion("1.0.0.0")]
-[assembly:AssemblyFileVersion("1.0.0.0")]
+[assembly:AssemblyVersion("1.0.1.0")]
+[assembly:AssemblyFileVersion("1.0.1.0")]
 
 internal static class Check
 {
@@ -21,8 +21,11 @@ internal static class Check
     const string Api = "https://api.github.com/repos/letilav0/VISE/releases/latest";
     internal const string Radio = "418b1459fec54529f68f4c25a6828d5e16cced237fff77b2faa0aa0723ec6a75";
     internal const string Rewind = "004b960e42886f8d95f2542f5705c98e43bd48dba7b2ac4e9d7bfb1c23c870a7";
+    internal const string Radio551 = "b56dd50c13aba3a44093a1207c00dac0db4b981931dc1ea9743193a22fa7d8ba";
+    internal const string Rewind531 = "cceae5ada0c42b0a8b1039929bb249869d1eaa83dea4e0d60a09e5c7553ffcd0";
+    internal const string Rewind532 = "4ea54134d05f1660f3149ec61b24f5bfb07a53fa91465a31b955c118eb76f40c";
     internal const string Core125 = "ebc290b36971d0106639911d39044f9e478ddee5d05d3ff5a424353c084dd845";
-    // The public R5.5 menu guard, src/vise_radio_order.hpp. These are exact
+    // The public R5.5 and R5.5.1 menu guard, src/vise_radio_order.hpp. These are exact
     // released core files. A version number alone is insufficient.
     internal static readonly Dictionary<string,string> Supported = new Dictionary<string,string> {
         { "1.1.0", "f4a7cef12fe1a80e9cb891ea060601c2d2c4e4107c10557b3222b7dc42fcf3bc" },
@@ -32,9 +35,14 @@ internal static class Check
     };
     internal sealed class Scan {
         internal string Version, Core, Audio, Replay;
-        internal bool RadioRecognized {get {return Audio==Radio;}}
+        internal bool RadioRecognized {get {return Audio==Radio || Audio==Radio551;}}
+        internal string ReleaseName {get {return Audio==Radio551 ? "R5.5.1" : "R5.5";}}
+        internal bool Recognizes(string v){
+            return RadioRecognized && v!=null && (Supported.ContainsKey(v) || (v=="1.2.5" && Audio==Radio551));
+        }
         internal bool Matched {get {
             string expected;
+            if(Version=="1.2.5") return Recognizes(Version) && Core==Core125;
             return RadioRecognized && !String.IsNullOrEmpty(Version) &&
                 Supported.TryGetValue(Version,out expected) && Core==expected;
         }}
@@ -50,8 +58,8 @@ internal static class Check
             if(String.IsNullOrEmpty(Version))return "Check manifest";
             return Version + (Conflict ? "  /  check files" : "");
         }}
-        internal string RadioText {get {return RadioRecognized ? "R5.5 release" : Audio==null?"Not detected":"Other build";}}
-        internal string RewindText {get {return Replay==Rewind ? "5.3 release" : Replay==null?"Not detected":"Other build";}}
+        internal string RadioText {get {return RadioRecognized ? ReleaseName+" release" : Audio==null?"Not detected":"Other build";}}
+        internal string RewindText {get {return Replay==Rewind532 ? "5.3.2 release" : Replay==Rewind531 ? "5.3.1 release" : Replay==Rewind ? "5.3 release" : Replay==null?"Not detected":"Other build";}}
     }
     static Dictionary<string,object> Parse(string json){
         return new JavaScriptSerializer { MaxJsonLength=1500000,RecursionLimit=30 }
@@ -75,7 +83,7 @@ internal static class Check
             ServicePointManager.SecurityProtocol=SecurityProtocolType.Tls12;
             var req=(HttpWebRequest)WebRequest.Create(Api);
             req.Method="GET";
-            req.UserAgent="ViceAirCheck/1.0";
+            req.UserAgent="ViceAirCheck/1.0.1";
             req.Accept="application/vnd.github+json";
             req.AllowAutoRedirect=false;
             req.UseDefaultCredentials=false;
@@ -148,15 +156,15 @@ internal static class Check
         if(s.Conflict)return "The VISE core and its version record disagree. Check the launcher folder and use the official Manager to review the installation.";
         if(s.Core==null || String.IsNullOrEmpty(s.Version))return "The core or the Windows version record is missing or unreadable. Check this copy in VISE Manager.";
         if(s.Audio==null)return "Vice Air is optional. The checker found no active radio file in plugins. Check your selected mod profile if you expected one.";
-        if(!s.RadioRecognized)return "This radio differs from the public R5.5 file. Check its own release notes for menu support. A custom build can work.";
-        if(!s.Matched)return "R5.5 does not recognize this core for the pause menu. Try F7 for radio settings. Check the guide before changing VISE.";
-        if(String.IsNullOrEmpty(latest))return "The installed core matches the R5.5 pause menu list. GitHub is unavailable. Check again before updating.";
-        if(new Version(latest)>new Version(s.Version) && !Supported.ContainsKey(latest))
-            return "R5.5 may lose the pause menu on VISE "+latest+". Check the guide before updating. You can try F7 if the menu disappears.";
+        if(!s.RadioRecognized)return "This radio differs from the known public files. Check its own release notes for menu support. A custom build can work.";
+        if(!s.Matched)return s.ReleaseName+" does not recognize this core for the pause menu. Try F7 for radio settings. Check the guide before changing VISE.";
+        if(String.IsNullOrEmpty(latest))return "The installed core matches the "+s.ReleaseName+" pause menu list. GitHub is unavailable. Check again before updating.";
+        if(new Version(latest)>new Version(s.Version) && !s.Recognizes(latest))
+            return s.ReleaseName+" may lose the pause menu on VISE "+latest+". Check the guide before updating. You can try F7 if the menu disappears.";
         if(new Version(latest)>new Version(s.Version))
-            return "Your current files match. The R5.5 menu list includes VISE "+latest+". Back up your profile and recheck the files after updating.";
+            return "Your current files match. The "+s.ReleaseName+" menu list includes VISE "+latest+". Back up your profile and recheck the files after updating.";
         if(new Version(latest)<new Version(s.Version))
             return "Your files match. The installed version is newer than the version GitHub reports. Check the official release page.";
-        return "Your core matches the R5.5 pause menu list and the latest VISE version. Confirm Custom Radio Settings under Pause in game.";
+        return "Your core matches the "+s.ReleaseName+" pause menu list and the latest VISE version. Confirm Custom Radio Settings under Pause in game.";
     }
 }

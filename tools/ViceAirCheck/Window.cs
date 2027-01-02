@@ -110,7 +110,7 @@ internal sealed class Window : Form
             result.Matched?"Current menu files match":result.RadioRecognized?"Review the menu before updating":"Menu support unknown");
         notice.ForeColor=result==null&&target==null?Ink:result!=null&&result.Matched?Mint:Amber;
         if(result!=null && result.Matched && version!=null &&
-           new Version(version)>new Version(result.Version) && !Check.Supported.ContainsKey(version)){
+           new Version(version)>new Version(result.Version) && !result.Recognizes(version)){
             notice.ForeColor=Amber;
             Set(notice,"Current files match   /   Review the update first");
         }

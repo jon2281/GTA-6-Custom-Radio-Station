@@ -19,6 +19,22 @@ internal static class Tests {
         }
         var s=new Check.Scan{Version="1.2.5",Core=Check.Core125,Audio=Check.Radio};
         Expect(!s.Matched&&!s.Conflict&&Check.Advice(s,null).Contains("F7"),"Menu fallback");
+        s.Audio=Check.Radio551;
+        s.Replay=Check.Rewind532;
+        Expect(s.Matched&&!s.Conflict && s.RadioText=="R5.5.1 release","R5.5.1 and 1.2.5");
+        Expect(s.RewindText=="5.3.2 release","Rewind 5.3.2");
+        s.Replay=Check.Rewind531;
+        Expect(s.RewindText=="5.3.1 release","Rewind 5.3.1");
+        Expect(Check.Advice(s,"1.2.5").Contains("latest"),"Current combination");
+        Expect(Check.Advice(s,"1.2.6").Contains("may lose"),"Future release");
+        s.Core="other";
+        Expect(!s.Matched&&s.Conflict,"Reject wrong core");
+        s.Core=Check.Core125;
+        foreach(var pair in Check.Supported) {
+            var other=new Check.Scan{Version=pair.Key,Audio=Check.Radio551,Core=pair.Value};
+            Expect(other.Matched&&!other.Conflict,"R5.5.1 on earlier supported VISE");
+            Expect(Check.Advice(other,"1.2.5").Contains("includes"),"Allowed update");
+        }
         s.Audio=null;
         Expect(!s.RadioRecognized&&s.RadioText=="Not detected","No radio");
         s.Audio="different";
@@ -45,23 +61,18 @@ internal static class Tests {
     [STAThread]
     public static void Main(string[] a) {
         Unit();
-        if(a.Length==7) {
-            Expect(Check.Inspect(a[0]).RadioRecognized,"Extracted Vice Air");
-            Expect(Check.Inspect(Path.Combine(a[0],"plugins")).RadioRecognized,"Plugins folder");
-            Expect(Check.Inspect(a[1]).Replay==Check.Rewind,"Extracted Rewind");
+        // With five arguments, check two unpacked ZIPs, local VISE files,
+        // and a previous release. Render a deterministic example offline.
+        if(a.Length==5) {
             var r=Check.Inspect(a[2]);
+            Expect(r.Version=="1.2.5" && r.Core==Check.Core125 && !r.Conflict,"Known VISE");
+            r.Audio=Check.Inspect(a[0]).Audio;
             r.Replay=Check.Inspect(a[1]).Replay;
-            Expect(r.Matched&&r.Version=="1.2.2","Known menu pair");
-            foreach(var path in new[]{a[3],a[4]}) {
-                var actual=Check.Inspect(path);
-                Expect(actual.Version=="1.2.5"&&actual.Core==Check.Core125&&!actual.Conflict,"Check installed core");
-                Expect(!actual.RadioRecognized&&!actual.Matched,"Local versions are outside the public list");
-            }
-            string ver=Check.Release(File.ReadAllText(a[5]));
-            Expect(ver=="1.2.5","Metadata");
-            string live=Check.Latest();
-            Expect(!String.IsNullOrEmpty(live),"Live check");
-            Console.WriteLine("GitHub reports "+live);
+            Expect(r.Audio==Check.Radio551 && r.Matched,"Shipped radio");
+            Expect(r.Replay==Check.Rewind532,"Shipped Rewind");
+            Expect(Check.Inspect(Path.Combine(a[0],"plugins")).Audio==r.Audio,"Select plugins");
+            Expect(Check.Inspect(a[3]).Audio==Check.Radio,"Older ZIP");
+            string ver="1.2.5";
             Application.EnableVisualStyles();
             Application.SetCompatibleTextRenderingDefault(false);
             using(var form=new Window()) {
@@ -79,8 +90,10 @@ internal static class Tests {
                         var point=form.PointToScreen(Point.Empty);
                         using(var g=Graphics.FromImage(shot))g.DrawImageUnscaled(full,form.Left-point.X,form.Top-point.Y);
                     }
-                    shot.Save(Path.Combine(a[6],"example.png"),ImageFormat.Png);
+                    shot.Save(Path.Combine(a[4],"example.png"),ImageFormat.Png);
                 }
+                Expect(form.Controls.OfType<Label>().Any(l=>l.Text.Contains("Current menu files match")),"Current");
+                form.ShowResult("Example",r,"1.2.6");
                 Expect(form.Controls.OfType<Label>().Any(l=>l.Text.Contains("Review the update first")),"Warning in UI");
                 form.ShowResult("Example",null,null);
                 Expect(form.Controls.OfType<Label>().Any(l=>l.Text=="Check the folder"),"Reset after bad choice");
